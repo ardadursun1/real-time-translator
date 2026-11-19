@@ -1,4 +1,4 @@
-"""Entry point: Per-Monitor DPI awareness, asyncio <-> Qt bridge (qasync) and the Phase 1 pipeline."""
+"""Entry point: Per-Monitor DPI awareness, asyncio <-> Qt bridge (qasync) and the Phase 1-2 pipeline."""
 from __future__ import annotations
 
 import ctypes
@@ -49,6 +49,11 @@ from core.debounce import (  # noqa: E402
 )
 from core.ocr.winrt_ocr import OcrUnavailableError, WinRtOcr, available_languages  # noqa: E402
 from core.preprocess import ColorMode, PreprocessConfig, preprocess  # noqa: E402
+from ui.overlay import OverlayStyle, SubtitleOverlay  # noqa: E402
+from ui.region_selector import (  # noqa: E402
+    DEFAULT_SETTINGS_PATH, GlobalHotkeyFilter, LayoutSettings, RegionSelectorController,
+    load_layout_settings, save_layout_settings,
+)
 
 logger = logging.getLogger("translator")
 
@@ -59,14 +64,28 @@ SIGNAL_POLL_MS = 200
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Real-time game subtitle reader (Phase 1: console output).")
-    parser.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"),
-                        help="Capture region in physical pixels, relative to the monitor's top-left.")
-    parser.add_argument("--monitor", type=int, default=0, help="Monitor (DXGI output) index. Default: 0")
+    parser = argparse.ArgumentParser(
+        description="Real-time game subtitle reader & click-through overlay (Phase 2)."
+    )
+    parser.add_argument(
+        "--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"),
+        help="OCR capture region in physical pixels (optional; defaults to config/user_settings.json).",
+    )
+    parser.add_argument(
+        "--overlay-roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"),
+        help="Translation display region in physical pixels (optional; defaults to saved settings).",
+    )
+    parser.add_argument("--monitor", type=int, default=None, help="Monitor index. Default: saved or 0")
     parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help=f"Scan rate {MIN_FPS}-{MAX_FPS}. Default: {DEFAULT_FPS}")
     parser.add_argument("--lang", default=None, help="OCR language tag, e.g. en-US. Default: user profile language")
     parser.add_argument("--color", choices=[m.value for m in ColorMode], default=ColorMode.GRAY.value,
                         help="Subtitle colour mask. Default: gray (no mask)")
+    parser.add_argument(
+        "--style", choices=[s.value for s in OverlayStyle], default=None,
+        help="Overlay visual style: 'band' (semi-transparent dark box) or 'outline' (thick black outline).",
+    )
+    parser.add_argument("--setup", action="store_true", help="Start directly in F9 Setup Mode.")
+    parser.add_argument("--no-overlay", action="store_true", help="Disable the visual overlay (console only).")
     parser.add_argument("--stable-ms", type=int, default=DebounceConfig.stable_ms)
     parser.add_argument("--grace-ms", type=int, default=DebounceConfig.grace_ms)
     parser.add_argument("--no-early-commit", action="store_true", help="Disable the early sentence rule.")
@@ -76,16 +95,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
     if args.list_langs:
         return args
-    if args.roi is None:
-        parser.error("--roi X Y W H is required (Phase 2 will add the F9 region selector).")
     if not MIN_FPS <= args.fps <= MAX_FPS:
         parser.error(f"--fps must be between {MIN_FPS} and {MAX_FPS}.")
-    if args.monitor < 0:
+    if args.monitor is not None and args.monitor < 0:
         parser.error("--monitor must be >= 0.")
     try:
-        args.region = Region(*args.roi)
+        args.roi_region = Region(*args.roi) if args.roi is not None else None
+        args.overlay_region = Region(*args.overlay_roi) if args.overlay_roi is not None else None
     except ValueError as exc:
-        parser.error(f"--roi: {exc}")
+        parser.error(f"invalid region: {exc}")
+    args.style_enum = OverlayStyle(args.style) if args.style is not None else None
     return args
 
 
@@ -120,29 +139,84 @@ class PipelineStats:
         self.reset(now)
 
 
-def handle_events(events: list) -> None:
+def handle_events(events: list, overlay: SubtitleOverlay | None) -> None:
     for event in events:
         if isinstance(event, SegmentReady):
             print(event.text, flush=True)
+            if overlay is not None:
+                # Phase 2 displays the recognized subtitle on the overlay (Phase 3-4 will feed translated text).
+                overlay.set_text(event.full_text if not event.early else event.text)
             logger.debug("segment line=%d early=%s full=%r", event.line_id, event.early, event.full_text)
         elif isinstance(event, LineInterrupted):
+            if overlay is not None:
+                overlay.clear_text()
             logger.debug("line %d interrupted", event.line_id)
         elif isinstance(event, ScreenCleared):
+            if overlay is not None:
+                overlay.clear_text()
             logger.debug("screen cleared (line %d)", event.line_id)
 
 
-async def run_pipeline(args: argparse.Namespace, stop: asyncio.Event) -> int:
+async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asyncio.Event) -> int:
     loop = asyncio.get_running_loop()
-    # dxcam/D3D objects stay on one dedicated thread; the Qt/asyncio thread is never blocked by capture.
+    first_run = not DEFAULT_SETTINGS_PATH.is_file() and args.roi_region is None
+    layout = load_layout_settings(
+        monitor_override=args.monitor,
+        roi_override=args.roi_region,
+        overlay_roi_override=args.overlay_region,
+        style_override=args.style_enum,
+    )
+    if args.roi_region is not None or args.overlay_region is not None or args.style_enum is not None:
+        save_layout_settings(layout)
+
+    # dxcam/D3D and GDI objects stay on one dedicated thread; Qt/asyncio thread is never blocked.
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture")
     capture: RegionCapture | None = None
     try:
         ocr = WinRtOcr(args.lang)
-        capture = await loop.run_in_executor(executor, RegionCapture, args.region, args.monitor)
+        capture = await loop.run_in_executor(
+            executor, RegionCapture, layout.ocr_region, layout.monitor
+        )
     except (OcrUnavailableError, CaptureError) as exc:
         logger.error("%s", exc)
         executor.shutdown(wait=True)
         return 2
+
+    overlay: SubtitleOverlay | None = None
+    selector: RegionSelectorController | None = None
+    hotkey: GlobalHotkeyFilter | None = None
+    pending_ocr_region: list[Region] = []
+
+    if not args.no_overlay:
+        overlay = SubtitleOverlay(
+            region=layout.overlay_region,
+            monitor_index=layout.monitor,
+            style=layout.overlay_style,
+        )
+
+        def on_layout_committed(new_layout: LayoutSettings) -> None:
+            if overlay is not None:
+                overlay.set_region(new_layout.overlay_region, new_layout.monitor)
+                overlay.clear_text()
+            pending_ocr_region.append(new_layout.ocr_region)
+
+        selector = RegionSelectorController(layout, on_commit=on_layout_committed)
+
+        def on_f9_pressed() -> None:
+            in_setup = selector.toggle_mode()
+            if overlay is not None and in_setup:
+                overlay.set_text("Kurulum Modu (F9): Kutuları konumlandırıp tekrar F9'a basın")
+                overlay.set_region(selector.overlay_box.region, selector.settings.monitor)
+
+        selector.overlay_box.region_changed.connect(
+            lambda reg: overlay.set_region(reg, selector.settings.monitor) if overlay is not None else None
+        )
+
+        hotkey = GlobalHotkeyFilter(on_f9_pressed)
+        hotkey.register()
+
+        if args.setup or first_run:
+            on_f9_pressed()
 
     prep_config = PreprocessConfig(color_mode=ColorMode(args.color))
     debouncer = SubtitleDebouncer(DebounceConfig(
@@ -155,10 +229,23 @@ async def run_pipeline(args: argparse.Namespace, stop: asyncio.Event) -> int:
 
     interval = 1.0 / args.fps
     stats = PipelineStats()
-    logger.info("Scanning at %d fps. Press Ctrl+C to stop.", args.fps)
+    logger.info(
+        "Scanning at %d fps (F9: Setup/Game mode toggle, Ctrl+C: stop).",
+        args.fps,
+    )
     next_deadline = loop.time()
     try:
         while not stop.is_set():
+            if pending_ocr_region:
+                new_reg = pending_ocr_region.pop()
+                pending_ocr_region.clear()
+                await loop.run_in_executor(executor, capture.set_region, new_reg)
+
+            if selector is not None and selector.is_setup_mode:
+                await asyncio.sleep(interval)
+                next_deadline = loop.time()
+                continue
+
             started = time.perf_counter()
             image = await loop.run_in_executor(executor, grab_and_preprocess)
             if image is None:
@@ -172,7 +259,7 @@ async def run_pipeline(args: argparse.Namespace, stop: asyncio.Event) -> int:
                     text = None
                 stats.record_frame((time.perf_counter() - started) * 1000)
                 events = debouncer.tick(loop.time()) if text is None else debouncer.update(text, loop.time())
-            handle_events(events)
+            handle_events(events, overlay)
             stats.maybe_log()
 
             next_deadline += interval
@@ -185,6 +272,12 @@ async def run_pipeline(args: argparse.Namespace, stop: asyncio.Event) -> int:
             except asyncio.TimeoutError:
                 pass
     finally:
+        if hotkey is not None:
+            hotkey.unregister()
+        if selector is not None:
+            selector.close()
+        if overlay is not None:
+            overlay.close()
         await loop.run_in_executor(executor, capture.close)
         executor.shutdown(wait=True)
         ocr.close()
@@ -214,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
 
     logger.debug("DPI awareness: %s", DPI_AWARENESS)
     app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
     loop = qasync.QEventLoop(app)
     asyncio.set_event_loop(loop)
     stop = asyncio.Event()
@@ -225,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     heartbeat.start(SIGNAL_POLL_MS)
 
     with loop:
-        return loop.run_until_complete(run_pipeline(args, stop))
+        return loop.run_until_complete(run_pipeline(args, app, stop))
 
 
 if __name__ == "__main__":

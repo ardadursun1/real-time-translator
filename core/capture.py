@@ -117,6 +117,13 @@ class _DxcamGrabber:
         self._ltrb = region.as_ltrb
         self.monitor_size = (camera.width, camera.height)
 
+    def set_region(self, region: Region) -> None:
+        if not region.fits(*self.monitor_size):
+            raise CaptureError(
+                f"Region {region} exceeds monitor bounds ({self.monitor_size[0]}x{self.monitor_size[1]})."
+            )
+        self._ltrb = region.as_ltrb
+
     def grab(self) -> np.ndarray | None:
         """Returns None when the desktop presented no new frame since the last call."""
         return self._camera.grab(region=self._ltrb)
@@ -146,9 +153,9 @@ class _BITMAPINFOHEADER(ctypes.Structure):
                 ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
 
 
-def _monitor_rects() -> list[tuple[int, int, int, int]]:
+def monitor_rects() -> list[tuple[int, int, int, int]]:
     """Physical monitor rectangles (l, t, r, b), primary first. Requires DPI awareness."""
-    user32 = ctypes.windll.user32
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
     rects: list[tuple[tuple[int, int, int, int], bool]] = []
     callback_type = ctypes.WINFUNCTYPE(
         wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
@@ -166,17 +173,22 @@ def _monitor_rects() -> list[tuple[int, int, int, int]]:
     return [rect for rect, _ in rects]
 
 
+def monitor_bounds(monitor_index: int = 0) -> tuple[int, int, int, int]:
+    """Return (left, top, width, height) in physical pixels for monitor_index."""
+    monitors = monitor_rects()
+    if not 0 <= monitor_index < len(monitors):
+        raise CaptureError(f"Monitor {monitor_index} not found ({len(monitors)} detected).")
+    left, top, right, bottom = monitors[monitor_index]
+    return left, top, right - left, bottom - top
+
+
 class _GdiGrabber:
     """BitBlt-based ROI capture. Slower than DXGI but works where Desktop Duplication is unsupported."""
 
     name = CaptureBackend.GDI.value
 
     def __init__(self, region: Region, monitor_index: int) -> None:
-        monitors = _monitor_rects()
-        if not 0 <= monitor_index < len(monitors):
-            raise CaptureError(f"Monitor {monitor_index} not found ({len(monitors)} detected).")
-        mon_left, mon_top, mon_right, mon_bottom = monitors[monitor_index]
-        width, height = mon_right - mon_left, mon_bottom - mon_top
+        mon_left, mon_top, width, height = monitor_bounds(monitor_index)
         if not region.fits(width, height):
             raise CaptureError(f"Region {region} exceeds monitor {monitor_index} bounds ({width}x{height}).")
 
@@ -206,22 +218,45 @@ class _GdiGrabber:
         self._gdi32.DeleteDC.restype = wintypes.BOOL
         self._gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
         self._gdi32.DeleteObject.restype = wintypes.BOOL
+        self._mon_left, self._mon_top = mon_left, mon_top
         self._x, self._y = mon_left + region.left, mon_top + region.top
         self._w, self._h = region.width, region.height
         self.monitor_size = (width, height)
 
         self._screen_dc = self._user32.GetDC(None)
         self._mem_dc = self._gdi32.CreateCompatibleDC(self._screen_dc)
-        self._bitmap = self._gdi32.CreateCompatibleBitmap(self._screen_dc, self._w, self._h)
+        self._bitmap = None
+        self._old_bitmap = None
+        self._allocate_bitmap(self._w, self._h)
+
+    def _allocate_bitmap(self, width: int, height: int) -> None:
+        if self._bitmap:
+            if self._old_bitmap:
+                self._gdi32.SelectObject(self._mem_dc, self._old_bitmap)
+            self._gdi32.DeleteObject(self._bitmap)
+            self._bitmap = None
+            self._old_bitmap = None
+        self._w, self._h = width, height
+        self._bitmap = self._gdi32.CreateCompatibleBitmap(self._screen_dc, width, height)
         if not (self._screen_dc and self._mem_dc and self._bitmap):
             self.close()
             raise CaptureError("Could not allocate GDI capture resources.")
         self._old_bitmap = self._gdi32.SelectObject(self._mem_dc, self._bitmap)
         self._info = _BITMAPINFOHEADER(
-            biSize=ctypes.sizeof(_BITMAPINFOHEADER), biWidth=self._w, biHeight=-self._h,  # top-down
+            biSize=ctypes.sizeof(_BITMAPINFOHEADER), biWidth=width, biHeight=-height,  # top-down
             biPlanes=1, biBitCount=32, biCompression=_BI_RGB,
         )
-        self._buffer = np.empty((self._h, self._w, 4), dtype=np.uint8)
+        self._buffer = np.empty((height, width, 4), dtype=np.uint8)
+
+    def set_region(self, region: Region) -> None:
+        if not region.fits(*self.monitor_size):
+            raise CaptureError(
+                f"Region {region} exceeds monitor bounds ({self.monitor_size[0]}x{self.monitor_size[1]})."
+            )
+        self._x = self._mon_left + region.left
+        self._y = self._mon_top + region.top
+        if (region.width, region.height) != (self._w, self._h):
+            self._allocate_bitmap(region.width, region.height)
 
     def grab(self) -> np.ndarray | None:
         if not self._gdi32.BitBlt(self._mem_dc, 0, 0, self._w, self._h,
@@ -290,6 +325,12 @@ class RegionCapture:
             else:
                 logger.warning("DXGI Desktop Duplication unsupported; using GDI capture fallback.")
         return _GdiGrabber(region, monitor_index)
+
+    def set_region(self, region: Region) -> None:
+        """Update the capture ROI on the capture thread and reset change detection."""
+        self._grabber.set_region(region)
+        self._detector.reset()
+        logger.info("Capture ROI updated: %s", region)
 
     def grab_if_changed(self) -> np.ndarray | None:
         """Return the ROI as a BGR array if it changed since the last call, else None."""
