@@ -1,0 +1,14 @@
+# Phase 1: core capture -> preprocess -> OCR -> debounce pipeline
+numpy>=1.26
+opencv-python-headless>=4.9
+dxcam>=0.0.5
+PySide6-Essentials>=6.6
+qasync>=0.27
+rapidfuzz>=3.6
+winrt-runtime>=2.0
+winrt-Windows.Foundation>=2.0
+winrt-Windows.Foundation.Collections>=2.0
+winrt-Windows.Globalization>=2.0
+winrt-Windows.Graphics.Imaging>=2.0
+winrt-Windows.Media.Ocr>=2.0
+winrt-Windows.Storage.Streams>=2.0
