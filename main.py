@@ -49,6 +49,7 @@ from core.debounce import (  # noqa: E402
 )
 from core.ocr.winrt_ocr import OcrUnavailableError, WinRtOcr, available_languages  # noqa: E402
 from core.preprocess import ColorMode, PreprocessConfig, preprocess  # noqa: E402
+from core.zero_cost_filter import DEFAULT_PROFILE, ZeroCostFilter  # noqa: E402
 from ui.overlay import OverlayStyle, SubtitleOverlay  # noqa: E402
 from ui.region_selector import (  # noqa: E402
     DEFAULT_SETTINGS_PATH, GlobalHotkeyFilter, LayoutSettings, RegionSelectorController,
@@ -83,6 +84,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--style", choices=[s.value for s in OverlayStyle], default=None,
         help="Overlay visual style: 'band' (semi-transparent dark box) or 'outline' (thick black outline).",
+    )
+    parser.add_argument(
+        "--profile", default=DEFAULT_PROFILE,
+        help=f"Game profile name for isolated SQLite cache. Default: {DEFAULT_PROFILE}",
     )
     parser.add_argument("--setup", action="store_true", help="Start directly in F9 Setup Mode.")
     parser.add_argument("--no-overlay", action="store_true", help="Disable the visual overlay (console only).")
@@ -139,13 +144,26 @@ class PipelineStats:
         self.reset(now)
 
 
-def handle_events(events: list, overlay: SubtitleOverlay | None) -> None:
+def handle_events(
+    events: list,
+    overlay: SubtitleOverlay | None,
+    zero_cost: ZeroCostFilter,
+) -> None:
     for event in events:
         if isinstance(event, SegmentReady):
-            print(event.text, flush=True)
+            hit = zero_cost.lookup(event.text)
+            if hit is not None:
+                display_text = hit.translation
+                print(
+                    f"[{hit.layer.value} {hit.elapsed_ms:.2f}ms score={hit.score:.0f}] "
+                    f"{event.text} -> {display_text}",
+                    flush=True,
+                )
+            else:
+                display_text = event.full_text if not event.early else event.text
+                print(f"[API_PENDING] {event.text}", flush=True)
             if overlay is not None:
-                # Phase 2 displays the recognized subtitle on the overlay (Phase 3-4 will feed translated text).
-                overlay.set_text(event.full_text if not event.early else event.text)
+                overlay.set_text(display_text)
             logger.debug("segment line=%d early=%s full=%r", event.line_id, event.early, event.full_text)
         elif isinstance(event, LineInterrupted):
             if overlay is not None:
@@ -222,6 +240,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
     debouncer = SubtitleDebouncer(DebounceConfig(
         stable_ms=args.stable_ms, grace_ms=args.grace_ms, early_commit=not args.no_early_commit,
     ))
+    zero_cost = ZeroCostFilter(game_profile=args.profile)
 
     def grab_and_preprocess():
         frame = capture.grab_if_changed()
@@ -259,7 +278,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                     text = None
                 stats.record_frame((time.perf_counter() - started) * 1000)
                 events = debouncer.tick(loop.time()) if text is None else debouncer.update(text, loop.time())
-            handle_events(events, overlay)
+            handle_events(events, overlay, zero_cost)
             stats.maybe_log()
 
             next_deadline += interval
@@ -272,6 +291,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             except asyncio.TimeoutError:
                 pass
     finally:
+        zero_cost.close()
         if hotkey is not None:
             hotkey.unregister()
         if selector is not None:

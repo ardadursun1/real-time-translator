@@ -14,6 +14,8 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QLabel
 
 DEFAULT_LINES = (
+    "Press E to interact",
+    "You gained 420 XP",
     "Press the old lever to open the gate.",
     "You made it. Now we can finally rest before the long road ahead.",
     "Where did the merchant go?",
