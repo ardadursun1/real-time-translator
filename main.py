@@ -378,6 +378,8 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             if overlay is not None:
                 overlay.set_region(new_layout.overlay_region, new_layout.monitor)
                 overlay.clear_text()
+                if not translation_running:
+                    overlay.hide()
             pending_ocr_region.append(new_layout.ocr_region)
 
         selector = RegionSelectorController(layout, on_commit=on_layout_committed)
@@ -394,8 +396,6 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                         task.cancel()
                 bg_tasks.clear()
                 debouncer.reset()
-                if selector is not None and selector.is_setup_mode:
-                    selector.enter_game_mode()
                 if overlay is not None:
                     overlay.clear_text()
                     overlay.hide()
@@ -406,6 +406,8 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                 if overlay is not None:
                     overlay.clear_text()
                     overlay.show()
+                    if selector is not None and selector.is_setup_mode:
+                        overlay.set_text("Kurulum Modu (F9): Kutuları konumlandırıp tekrar F9'a basın")
                 logger.info("Translation pipeline RESUMED by user.")
 
             if settings_win is not None:
@@ -419,12 +421,14 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
         def on_f9_pressed() -> None:
             if selector is None:
                 return
-            if not translation_running:
-                set_translation_running(True)
             in_setup = selector.toggle_mode()
-            if overlay is not None and in_setup:
-                overlay.set_text("Kurulum Modu (F9): Kutuları konumlandırıp tekrar F9'a basın")
+            if overlay is not None:
                 overlay.set_region(selector.overlay_box.region, selector.settings.monitor)
+                if in_setup and translation_running:
+                    overlay.set_text("Kurulum Modu (F9): Kutuları konumlandırıp tekrar F9'a basın")
+                elif not translation_running:
+                    overlay.clear_text()
+                    overlay.hide()
 
         selector.overlay_box.region_changed.connect(
             lambda reg: overlay.set_region(reg, selector.settings.monitor) if overlay is not None else None
@@ -437,10 +441,10 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             settings=app_cfg,
             on_toggle_f9=on_f9_pressed,
             translation_running=translation_running,
-            hide_on_close=True,
         )
         settings_win.settings_saved.connect(pending_settings.append)
         settings_win.toggle_translation_requested.connect(toggle_translation_running)
+        settings_win.window_closed.connect(stop.set)
 
         def open_settings_window() -> None:
             if settings_win is None:

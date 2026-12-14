@@ -334,17 +334,17 @@ def _make_secret_input(initial_value: str, env_var_hint: str) -> tuple[QWidget, 
 
 
 class SettingsWindow(QWidget):
-    """Standard top-level Windows Control & Settings window (Taskbar + Alt+Tab visible, X hides to Tray)."""
+    """Standard top-level Windows Control & Settings window (Taskbar + Alt+Tab visible, X exits app)."""
 
     settings_saved = Signal(AppSettings)
     toggle_translation_requested = Signal()
+    window_closed = Signal()
 
     def __init__(
         self,
         settings: AppSettings,
         on_toggle_f9=None,
         translation_running: bool = True,
-        hide_on_close: bool = True,
         settings_path: Path = DEFAULT_SETTINGS_PATH,
         profiles_dir: Path = PROFILES_DIR,
         parent: QWidget | None = None,
@@ -353,8 +353,7 @@ class SettingsWindow(QWidget):
         self._settings = settings
         self._on_toggle_f9 = on_toggle_f9
         self._translation_running = translation_running
-        self._hide_on_close = hide_on_close
-        self._allow_real_close = False
+        self._closing_emitted = False
         self._settings_path = settings_path
         self._profiles_dir = profiles_dir
 
@@ -460,15 +459,14 @@ class SettingsWindow(QWidget):
         self._populate_from_settings(settings)
 
     def force_close(self) -> None:
-        """Destroy/close window on application shutdown without hiding to tray."""
-        self._allow_real_close = True
+        """Close window cleanly during pipeline teardown without re-emitting shutdown."""
+        self._closing_emitted = True
         self.close()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        if self._hide_on_close and not self._allow_real_close:
-            event.ignore()
-            self.hide()
-            return
+        if not self._closing_emitted:
+            self._closing_emitted = True
+            self.window_closed.emit()
         super().closeEvent(event)
 
     # ------------------------------------------------------------------ UI builders
@@ -551,7 +549,7 @@ class SettingsWindow(QWidget):
 
         tip = QLabel(
             "İpucu: Oyunun görüntü ayarlarından <b>Borderless Windowed (Çerçevesiz Pencere)</b> modunu seçin. "
-            "Bu pencereyi küçültebilir veya <b>X</b> ile sağ alt Sistem Tepsisine (<b>TR</b> ikonu) gizleyebilirsiniz."
+            "Bu pencereyi küçülterek arka planda çalıştırabilir, <b>X</b> ile uygulamayı tamamen kapatabilirsiniz."
         )
         tip.setWordWrap(True)
         layout.addWidget(tip)

@@ -73,6 +73,7 @@ def apply_overlay_win32_flags(
     click_through: bool = True,
     no_activate: bool = True,
     exclude_from_capture: bool = True,
+    show_window: bool = True,
 ) -> None:
     """Apply TopMost, WS_EX_TRANSPARENT, WS_EX_NOACTIVATE and WDA_EXCLUDEFROMCAPTURE to a window."""
     if _USER32 is None or not hwnd:
@@ -88,11 +89,14 @@ def apply_overlay_win32_flags(
     else:
         style &= ~_WS_EX_TRANSPARENT
     _USER32._set_long_ptr(hwnd, _GWL_EXSTYLE, style)
+    swp_flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_FRAMECHANGED
+    if show_window:
+        swp_flags |= _SWP_SHOWWINDOW
     _USER32.SetWindowPos(
         hwnd,
         wintypes.HWND(_HWND_TOPMOST),
         0, 0, 0, 0,
-        _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_FRAMECHANGED | _SWP_SHOWWINDOW,
+        swp_flags,
     )
     affinity = _WDA_EXCLUDEFROMCAPTURE if exclude_from_capture else _WDA_NONE
     if not _USER32.SetWindowDisplayAffinity(hwnd, affinity):
@@ -235,6 +239,7 @@ class SubtitleOverlay(QWidget):
             click_through=True,
             no_activate=True,
             exclude_from_capture=True,
+            show_window=self.isVisible(),
         )
 
     def _wrap_lines(self, metrics: QFontMetrics, max_width: int) -> list[str]:

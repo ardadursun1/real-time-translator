@@ -24,7 +24,7 @@ from main import (
     handle_events,
 )
 from providers.base import BaseProvider, ProviderError, ProviderTier
-from ui.overlay import OverlayStyle
+from ui.overlay import OverlayStyle, SubtitleOverlay
 from ui.region_selector import LayoutSettings, load_layout_settings, save_layout_settings
 from ui.settings_window import (
     AppSettings,
@@ -166,12 +166,11 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
             engine = RapidOcrEngine()
             engine.close()
 
-    def test_settings_window_taskbar_flags_hide_to_tray_and_start_stop_sync(self) -> None:
+    def test_settings_window_taskbar_flags_close_exit_and_paused_overlay_stay_hidden(self) -> None:
         initial = AppSettings()
         win = SettingsWindow(
             settings=initial,
             translation_running=True,
-            hide_on_close=True,
             settings_path=self.settings_path,
             profiles_dir=self.profiles_dir,
         )
@@ -195,6 +194,14 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Başlat", win._toggle_run_btn.text())
         self.assertIn("Başlat", tray._act_toggle_run.text())
 
+        # Hidden overlay (paused state) must stay hidden even when F9 selector updates its region
+        ov = SubtitleOverlay(Region(100, 100, 500, 90), 0, OverlayStyle.BAND)
+        ov.hide()
+        self.assertFalse(ov.isVisible())
+        ov.set_region(Region(120, 140, 520, 95), 0)
+        self.assertFalse(ov.isVisible())
+        ov.close()
+
         # Save settings keeps window open and strips pasted API keys
         saved_events: list[AppSettings] = []
         win.settings_saved.connect(saved_events.append)
@@ -208,12 +215,14 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(saved_events), 1)
         self.assertEqual(saved_events[0].providers["nvidia_nim"]["api_key"], "nvapi-trimmed")
 
-        # Clicking X (close) hides window to System Tray instead of destroying it
+        # Clicking X (close) emits window_closed to terminate the full application cleanly
+        closed_signals: list[int] = []
+        win.window_closed.connect(lambda: closed_signals.append(1))
         win.close()
+        self.assertEqual(len(closed_signals), 1)
         self.assertFalse(win.isVisible())
 
         tray.close()
-        win.force_close()
 
     async def test_explicit_overlay_warnings_and_app_log_on_missing_key_or_api_error(self) -> None:
         log_path = self.base / "app.log"
