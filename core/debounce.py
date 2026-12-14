@@ -111,6 +111,14 @@ class SubtitleDebouncer:
     def state(self) -> DebounceState:
         return self._state
 
+    def reset(self) -> None:
+        """Reset debouncer state when capture/translation is paused or restarted."""
+        self._state = DebounceState.IDLE
+        self._candidate = ""
+        self._emitted = []
+        self._empty_since = None
+        self._extension_steps = 0
+
     def update(self, text: str, now: float) -> list[DebounceEvent]:
         text = text.strip()
         if not text:

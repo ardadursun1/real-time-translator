@@ -180,5 +180,6 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 data/cache.db
+data/app.log*
 config/user_settings.json
 !real_time_translator.spec

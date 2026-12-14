@@ -10,6 +10,7 @@ FORBIDDEN_BUNDLED_FILES = (
     Path(".env"),
     Path("config/user_settings.json"),
     Path("data/cache.db"),
+    Path("data/app.log"),
 )
 
 

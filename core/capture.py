@@ -332,6 +332,10 @@ class RegionCapture:
         self._detector.reset()
         logger.info("Capture ROI updated: %s", region)
 
+    def reset_detector(self) -> None:
+        """Force the next frame after resuming from pause to be evaluated by OCR."""
+        self._detector.reset()
+
     def grab_if_changed(self) -> np.ndarray | None:
         """Return the ROI as a BGR array if it changed since the last call, else None."""
         frame = self._grabber.grab()

@@ -46,7 +46,9 @@ import asyncio  # noqa: E402
 import logging  # noqa: E402
 import signal  # noqa: E402
 import time  # noqa: E402
+from collections.abc import Callable  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+from logging.handlers import RotatingFileHandler  # noqa: E402
 
 import qasync  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
@@ -78,9 +80,14 @@ from ui.settings_window import (  # noqa: E402
 
 logger = logging.getLogger("translator")
 
+APP_LOG_PATH = Path("data/app.log")
+OVERLAY_WARN_NO_KEY = "[API Anahtarı Gerekli — Ayarları Aç]"
+OVERLAY_WARN_ERROR = "[Çeviri Hatası]"
+
 MIN_FPS, MAX_FPS = 1, 30
 STATS_INTERVAL_S = 5.0
 SIGNAL_POLL_MS = 200
+PAUSED_IDLE_SLEEP_S = 0.15
 
 
 def _console_print(text: str) -> None:
@@ -120,8 +127,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Multi-API execution strategy ('progressive', 'bounded_window', 'smart_single').",
     )
     parser.add_argument("--setup", action="store_true", help="Start directly in F9 Setup Mode.")
-    parser.add_argument("--settings", action="store_true", help="Open the Settings window on startup.")
-    parser.add_argument("--no-overlay", action="store_true", help="Disable visual overlay & tray (console only).")
+    parser.add_argument("--settings", action="store_true", help="Bring Settings window to front on startup (default when GUI enabled).")
+    parser.add_argument("--minimized", action="store_true", help="Start hidden in the System Tray instead of showing Settings.")
+    parser.add_argument("--no-overlay", action="store_true", help="Disable visual overlay, Settings GUI & tray (console only).")
     parser.add_argument("--stable-ms", type=int, default=DebounceConfig.stable_ms)
     parser.add_argument("--grace-ms", type=int, default=DebounceConfig.grace_ms)
     parser.add_argument("--no-early-commit", action="store_true", help="Disable the early sentence rule.")
@@ -181,6 +189,7 @@ def handle_events(
     zero_cost: ZeroCostFilter,
     router: TranslationRouter,
     bg_tasks: set[asyncio.Task],
+    is_running: Callable[[], bool] = lambda: True,
 ) -> None:
     for event in events:
         if isinstance(event, SegmentReady):
@@ -191,11 +200,15 @@ def handle_events(
                     f"[{hit.layer.value} {hit.elapsed_ms:.2f}ms score={hit.score:.0f}] "
                     f"{event.text} -> {display_text}"
                 )
-                if overlay is not None:
+                if overlay is not None and is_running():
                     overlay.set_text(display_text)
                 router.context.record_turn(event.text, display_text)
             elif router.providers:
+                gen_id = router.next_generation()
+
                 def _on_router_update(out: RouterOutput) -> None:
+                    if not is_running():
+                        return
                     tag = "REFINE" if out.is_refinement else "API"
                     _console_print(
                         f"[{tag}:{out.provider_name} {out.latency_ms:.0f}ms "
@@ -206,16 +219,32 @@ def handle_events(
                         overlay.set_text(out.translated_text)
                     zero_cost.learn(out.source_text, out.translated_text)
 
-                task = asyncio.create_task(
-                    router.translate_subtitle(event.text, on_update=_on_router_update)
-                )
+                async def _translate_and_guard(source_line: str, expected_gen: int) -> None:
+                    res = await router.translate_subtitle(
+                        source_line,
+                        on_update=_on_router_update,
+                        generation_id=expected_gen,
+                    )
+                    if res is None and expected_gen == router.generation_id and is_running():
+                        logger.error(
+                            "Translation failed across all configured providers (gen=%d) for line: %s",
+                            expected_gen, source_line,
+                        )
+                        _console_print(f"[TRANSLATION_ERROR gen={expected_gen}] {source_line}")
+                        if overlay is not None:
+                            overlay.set_text(OVERLAY_WARN_ERROR)
+
+                task = asyncio.create_task(_translate_and_guard(event.text, gen_id))
                 bg_tasks.add(task)
                 task.add_done_callback(bg_tasks.discard)
             else:
-                display_text = event.full_text if not event.early else event.text
-                _console_print(f"[API_PENDING] {event.text}")
-                if overlay is not None:
-                    overlay.set_text(display_text)
+                logger.warning(
+                    "No API provider configured; cannot translate uncached subtitle: %s",
+                    event.text,
+                )
+                _console_print(f"[NO_API_KEY] {event.text}")
+                if overlay is not None and is_running():
+                    overlay.set_text(OVERLAY_WARN_NO_KEY)
             logger.debug("segment line=%d early=%s full=%r", event.line_id, event.early, event.full_text)
         elif isinstance(event, LineInterrupted):
             router.next_generation()
@@ -304,8 +333,10 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
     tray: SystemTrayController | None = None
     settings_win: SettingsWindow | None = None
 
+    translation_running = True
     pending_ocr_region: list[Region] = []
     pending_settings: list[AppSettings] = []
+    pending_detector_reset = False
 
     prep_config = PreprocessConfig(color_mode=ColorMode(app_cfg.color_mode))
     debouncer = SubtitleDebouncer(DebounceConfig(
@@ -332,7 +363,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
         )
     else:
         logger.warning(
-            "No API keys configured yet; open Settings from the System Tray to enter an API key."
+            "No API keys configured yet; enter an API key in the Settings window."
         )
 
     if not args.no_overlay:
@@ -351,9 +382,45 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
 
         selector = RegionSelectorController(layout, on_commit=on_layout_committed)
 
+        def set_translation_running(active: bool) -> None:
+            nonlocal translation_running, pending_detector_reset
+            if translation_running == active:
+                return
+            translation_running = active
+            if not active:
+                router.next_generation()
+                for task in list(bg_tasks):
+                    if not task.done():
+                        task.cancel()
+                bg_tasks.clear()
+                debouncer.reset()
+                if selector is not None and selector.is_setup_mode:
+                    selector.enter_game_mode()
+                if overlay is not None:
+                    overlay.clear_text()
+                    overlay.hide()
+                logger.info("Translation pipeline PAUSED by user.")
+            else:
+                debouncer.reset()
+                pending_detector_reset = True
+                if overlay is not None:
+                    overlay.clear_text()
+                    overlay.show()
+                logger.info("Translation pipeline RESUMED by user.")
+
+            if settings_win is not None:
+                settings_win.set_translation_running(active)
+            if tray is not None:
+                tray.set_translation_running(active)
+
+        def toggle_translation_running() -> None:
+            set_translation_running(not translation_running)
+
         def on_f9_pressed() -> None:
             if selector is None:
                 return
+            if not translation_running:
+                set_translation_running(True)
             in_setup = selector.toggle_mode()
             if overlay is not None and in_setup:
                 overlay.set_text("Kurulum Modu (F9): Kutuları konumlandırıp tekrar F9'a basın")
@@ -366,37 +433,38 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
         hotkey = GlobalHotkeyFilter(on_f9_pressed)
         hotkey.register()
 
-        def open_settings_dialog() -> None:
-            nonlocal settings_win
-            latest = load_app_settings()
-            if settings_win is not None and settings_win.isVisible():
-                settings_win.raise_()
-                settings_win.activateWindow()
-                return
-            settings_win = SettingsWindow(
-                settings=latest,
-                on_toggle_f9=on_f9_pressed,
-            )
-            settings_win.settings_saved.connect(pending_settings.append)
-            settings_win.show()
-            settings_win.raise_()
-            settings_win.activateWindow()
+        settings_win = SettingsWindow(
+            settings=app_cfg,
+            on_toggle_f9=on_f9_pressed,
+            translation_running=translation_running,
+            hide_on_close=True,
+        )
+        settings_win.settings_saved.connect(pending_settings.append)
+        settings_win.toggle_translation_requested.connect(toggle_translation_running)
 
-        tray = SystemTrayController()
-        tray.open_settings_requested.connect(open_settings_dialog)
+        def open_settings_window() -> None:
+            if settings_win is None:
+                return
+            if not settings_win.isVisible():
+                settings_win.reload_settings(load_app_settings())
+            settings_win.present()
+
+        tray = SystemTrayController(translation_running=translation_running)
+        tray.toggle_translation_requested.connect(toggle_translation_running)
+        tray.open_settings_requested.connect(open_settings_window)
         tray.toggle_setup_requested.connect(on_f9_pressed)
         tray.quit_requested.connect(stop.set)
         tray.show()
 
         if args.setup or first_run:
             on_f9_pressed()
-        if args.settings or (not providers and first_run):
-            QTimer.singleShot(150, open_settings_dialog)
+        if not args.minimized or args.settings:
+            settings_win.present()
 
     interval = 1.0 / app_cfg.fps
     stats = PipelineStats()
     logger.info(
-        "Scanning at %d fps (F9: Setup/Game mode, System Tray: Settings/Exit, Ctrl+C: stop).",
+        "Scanning at %d fps (F9: Setup/Game mode, System Tray: Settings/Pause/Exit).",
         app_cfg.fps,
     )
     next_deadline = loop.time()
@@ -406,6 +474,10 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                 new_reg = pending_ocr_region.pop()
                 pending_ocr_region.clear()
                 await loop.run_in_executor(executor, capture.set_region, new_reg)
+
+            if pending_detector_reset:
+                pending_detector_reset = False
+                await loop.run_in_executor(executor, capture.reset_detector)
 
             if pending_settings:
                 new_cfg = pending_settings.pop()
@@ -446,6 +518,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                     context_manager=context_mgr,
                 )
                 app_cfg = new_cfg
+                pending_detector_reset = True
                 logger.info(
                     "Applied updated settings: fps=%d ocr=%s strategy=%s profile=%s providers=%s",
                     app_cfg.fps, ocr.name, app_cfg.strategy, app_cfg.active_profile,
@@ -455,8 +528,16 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                     tray.notify(
                         "Ayarlar Uygulandı",
                         f"Profil: {app_cfg.active_profile} | Aktif Sağlayıcılar: "
-                        f"{', '.join(p.name for p in new_providers) or 'Yok (Önbellek Modu)'}",
+                        f"{', '.join(p.name for p in new_providers) or 'Yok (API Anahtarı Gerekli)'}",
                     )
+
+            if not translation_running:
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=PAUSED_IDLE_SLEEP_S)
+                except asyncio.TimeoutError:
+                    pass
+                next_deadline = loop.time()
+                continue
 
             if selector is not None and selector.is_setup_mode:
                 await asyncio.sleep(interval)
@@ -481,7 +562,14 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                     text = None
                 stats.record_frame((time.perf_counter() - started) * 1000)
                 events = debouncer.tick(loop.time()) if text is None else debouncer.update(text, loop.time())
-            handle_events(events, overlay, zero_cost, router, bg_tasks)
+            handle_events(
+                events,
+                overlay,
+                zero_cost,
+                router,
+                bg_tasks,
+                is_running=lambda: translation_running,
+            )
             stats.maybe_log()
 
             next_deadline += interval
@@ -499,7 +587,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
         await router.aclose()
         zero_cost.close()
         if settings_win is not None:
-            settings_win.close()
+            settings_win.force_close()
         if tray is not None:
             tray.close()
         if hotkey is not None:
@@ -514,16 +602,35 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
     return 0
 
 
-def configure_logging(verbose: bool) -> None:
-    if sys.stderr is None:
-        logging.getLogger().addHandler(logging.NullHandler())
-        return
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-        stream=sys.stderr,
+def configure_logging(verbose: bool, log_file: Path = APP_LOG_PATH) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    fmt = logging.Formatter(
+        fmt="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
     )
+    root = logging.getLogger()
+    root.setLevel(level)
+    root.handlers.clear()
+
+    try:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            log_file, maxBytes=2 * 1024 * 1024, backupCount=1, encoding="utf-8"
+        )
+        file_handler.setLevel(level)
+        file_handler.setFormatter(fmt)
+        root.addHandler(file_handler)
+    except OSError:
+        pass
+
+    if sys.stderr is not None:
+        console_handler = logging.StreamHandler(sys.stderr)
+        console_handler.setLevel(level)
+        console_handler.setFormatter(fmt)
+        root.addHandler(console_handler)
+
+    if not root.handlers:
+        root.addHandler(logging.NullHandler())
 
 
 def main(argv: list[str] | None = None) -> int:

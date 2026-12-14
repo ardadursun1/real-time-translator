@@ -1,4 +1,4 @@
-"""Settings GUI, Game Profile & Glossary editor, and System Tray controller (PySide6)."""
+"""Settings & Control Window, Game Profile & Glossary editor, and System Tray controller (PySide6)."""
 from __future__ import annotations
 
 import json
@@ -10,12 +10,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRect, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -77,6 +77,30 @@ def default_providers_config() -> dict[str, dict]:
             "model": os.getenv("OLLAMA_MODEL", "llama3.1:8b").strip() or "llama3.1:8b",
         },
     }
+
+
+def sanitize_providers_config(raw_providers: dict[str, dict] | None) -> dict[str, dict]:
+    """Strip whitespace from all API keys, URLs, and model names while keeping defaults intact."""
+    merged = default_providers_config()
+    if not isinstance(raw_providers, dict):
+        return merged
+    for sec_name, defaults in merged.items():
+        user_sec = raw_providers.get(sec_name)
+        if not isinstance(user_sec, dict):
+            continue
+        for key, default_val in list(defaults.items()):
+            if key not in user_sec or user_sec[key] is None:
+                continue
+            if isinstance(default_val, bool):
+                defaults[key] = bool(user_sec[key])
+            else:
+                val_str = str(user_sec[key]).strip()
+                if key == "api_key":
+                    # Keep empty string when blank so .env fallback is never clobbered
+                    defaults[key] = val_str
+                elif val_str:
+                    defaults[key] = val_str
+    return merged
 
 
 @dataclass
@@ -188,7 +212,7 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 
 
 def load_app_settings(path: Path = DEFAULT_SETTINGS_PATH) -> AppSettings:
-    """Load AppSettings from config/user_settings.json while preserving defaults."""
+    """Load AppSettings from config/user_settings.json with .strip() sanitization."""
     settings = AppSettings()
     if not path.is_file():
         return settings
@@ -204,45 +228,32 @@ def load_app_settings(path: Path = DEFAULT_SETTINGS_PATH) -> AppSettings:
         settings.source_lang = raw["source_lang"].strip()
     if isinstance(raw.get("target_lang"), str) and raw["target_lang"].strip():
         settings.target_lang = raw["target_lang"].strip()
-    if raw.get("ocr_engine") in ("winrt", "rapidocr"):
-        settings.ocr_engine = raw["ocr_engine"]
-    if raw.get("color_mode") in {m.value for m in ColorMode}:
-        settings.color_mode = raw["color_mode"]
-    if raw.get("overlay_style") in {s.value for s in OverlayStyle}:
-        settings.overlay_style = raw["overlay_style"]
+    if isinstance(raw.get("ocr_engine"), str) and raw["ocr_engine"].strip() in ("winrt", "rapidocr"):
+        settings.ocr_engine = raw["ocr_engine"].strip()
+    if isinstance(raw.get("color_mode"), str) and raw["color_mode"].strip() in {m.value for m in ColorMode}:
+        settings.color_mode = raw["color_mode"].strip()
+    if isinstance(raw.get("overlay_style"), str) and raw["overlay_style"].strip() in {s.value for s in OverlayStyle}:
+        settings.overlay_style = raw["overlay_style"].strip()
     if isinstance(raw.get("font_size"), int):
         settings.font_size = max(12, min(48, raw["font_size"]))
     if isinstance(raw.get("fps"), int):
         settings.fps = max(1, min(30, raw["fps"]))
-    if raw.get("strategy") in {s.value for s in RoutingStrategy}:
-        settings.strategy = raw["strategy"]
+    if isinstance(raw.get("strategy"), str) and raw["strategy"].strip() in {s.value for s in RoutingStrategy}:
+        settings.strategy = raw["strategy"].strip()
     if isinstance(raw.get("active_profile"), str):
         try:
             settings.active_profile = validate_profile_name(raw["active_profile"])
         except ValueError:
             settings.active_profile = DEFAULT_PROFILE
 
-    raw_providers = raw.get("providers")
-    if isinstance(raw_providers, dict):
-        merged = default_providers_config()
-        for sec_name, defaults in merged.items():
-            user_sec = raw_providers.get(sec_name)
-            if isinstance(user_sec, dict):
-                for key, default_val in defaults.items():
-                    if key in user_sec and user_sec[key] is not None:
-                        if isinstance(default_val, bool):
-                            defaults[key] = bool(user_sec[key])
-                        else:
-                            val_str = str(user_sec[key]).strip()
-                            if val_str or key == "api_key":
-                                defaults[key] = val_str
-        settings.providers = merged
+    if isinstance(raw.get("providers"), dict):
+        settings.providers = sanitize_providers_config(raw["providers"])
 
     return settings
 
 
 def save_app_settings(settings: AppSettings, path: Path = DEFAULT_SETTINGS_PATH) -> None:
-    """Atomically save AppSettings into config/user_settings.json without losing ROI regions."""
+    """Atomically save stripped AppSettings into config/user_settings.json without losing ROI regions."""
     existing: dict = {}
     if path.is_file():
         try:
@@ -252,18 +263,21 @@ def save_app_settings(settings: AppSettings, path: Path = DEFAULT_SETTINGS_PATH)
         except (OSError, json.JSONDecodeError):
             existing = {}
 
+    clean_providers = sanitize_providers_config(settings.providers)
+    settings.providers = clean_providers
+
     existing.update(
         {
-            "source_lang": settings.source_lang,
-            "target_lang": settings.target_lang,
-            "ocr_engine": settings.ocr_engine,
-            "color_mode": settings.color_mode,
-            "overlay_style": settings.overlay_style,
+            "source_lang": settings.source_lang.strip() or "en-US",
+            "target_lang": settings.target_lang.strip() or "tr",
+            "ocr_engine": settings.ocr_engine.strip() or "winrt",
+            "color_mode": settings.color_mode.strip() or ColorMode.GRAY.value,
+            "overlay_style": settings.overlay_style.strip() or OverlayStyle.BAND.value,
             "font_size": int(settings.font_size),
             "fps": int(settings.fps),
-            "strategy": settings.strategy,
+            "strategy": settings.strategy.strip() or RoutingStrategy.PROGRESSIVE.value,
             "active_profile": validate_profile_name(settings.active_profile),
-            "providers": settings.providers,
+            "providers": clean_providers,
         }
     )
     _atomic_write_json(path, existing)
@@ -298,12 +312,12 @@ def _make_secret_input(initial_value: str, env_var_hint: str) -> tuple[QWidget, 
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(6)
 
-    edit = QLineEdit(initial_value)
+    edit = QLineEdit(initial_value.strip())
     edit.setEchoMode(QLineEdit.EchoMode.Password)
-    if os.getenv(env_var_hint, "").strip() and not initial_value:
-        edit.setPlaceholderText(f".env ({env_var_hint}) üzerinden aktif — üzerine yazmak için girin")
+    if os.getenv(env_var_hint, "").strip() and not initial_value.strip():
+        edit.setPlaceholderText(f".env ({env_var_hint}) üzerinden aktif — boş bırakırsanız .env korunur")
     else:
-        edit.setPlaceholderText("API anahtarınızı girin (isteğe bağlı)")
+        edit.setPlaceholderText("API anahtarınızı girin (boşluklar otomatik temizlenir)")
 
     toggle_btn = QPushButton("Göster")
     toggle_btn.setCheckable(True)
@@ -319,15 +333,18 @@ def _make_secret_input(initial_value: str, env_var_hint: str) -> tuple[QWidget, 
     return container, edit
 
 
-class SettingsWindow(QDialog):
-    """Tabbed graphical configuration dialog for providers, OCR/overlay, and game profiles."""
+class SettingsWindow(QWidget):
+    """Standard top-level Windows Control & Settings window (Taskbar + Alt+Tab visible, X hides to Tray)."""
 
     settings_saved = Signal(AppSettings)
+    toggle_translation_requested = Signal()
 
     def __init__(
         self,
         settings: AppSettings,
         on_toggle_f9=None,
+        translation_running: bool = True,
+        hide_on_close: bool = True,
         settings_path: Path = DEFAULT_SETTINGS_PATH,
         profiles_dir: Path = PROFILES_DIR,
         parent: QWidget | None = None,
@@ -335,37 +352,124 @@ class SettingsWindow(QDialog):
         super().__init__(parent)
         self._settings = settings
         self._on_toggle_f9 = on_toggle_f9
+        self._translation_running = translation_running
+        self._hide_on_close = hide_on_close
+        self._allow_real_close = False
         self._settings_path = settings_path
         self._profiles_dir = profiles_dir
 
-        self.setWindowTitle("Gerçek Zamanlı Oyun Altyazı Çevirmeni — Ayarlar")
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.setWindowTitle("Gerçek Zamanlı Oyun Altyazı Çevirmeni — Kontrol & Ayarlar")
         self.setWindowIcon(create_app_icon())
-        self.setMinimumSize(640, 560)
+        self.setMinimumSize(680, 590)
 
         root = QVBoxLayout(self)
+
+        # Top status & quick-control bar
+        status_bar = QFrame()
+        status_bar.setFrameShape(QFrame.Shape.StyledPanel)
+        status_row = QHBoxLayout(status_bar)
+        status_row.setContentsMargins(10, 6, 10, 6)
+
+        self._status_label = QLabel()
+        status_font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
+        self._status_label.setFont(status_font)
+        status_row.addWidget(self._status_label, 1)
+
+        self._save_feedback_label = QLabel("")
+        self._save_feedback_label.setStyleSheet("color: #1b8a3d; font-weight: 600;")
+        status_row.addWidget(self._save_feedback_label)
+        root.addWidget(status_bar)
+
         self._tabs = QTabWidget()
         self._tabs.addTab(self._build_general_tab(), "Genel, OCR && Overlay")
         self._tabs.addTab(self._build_providers_tab(), "API Sağlayıcıları (BYOK)")
         self._tabs.addTab(self._build_profiles_tab(), "Oyun Profili && Sözlük")
         root.addWidget(self._tabs, 1)
 
+        # Bottom control bar
         btn_row = QHBoxLayout()
+        self._toggle_run_btn = QPushButton()
+        self._toggle_run_btn.setMinimumWidth(165)
+        self._toggle_run_btn.setMinimumHeight(32)
+        self._toggle_run_btn.clicked.connect(self.toggle_translation_requested.emit)
+        btn_row.addWidget(self._toggle_run_btn)
+
         if self._on_toggle_f9 is not None:
             f9_btn = QPushButton("Konumlandırıcıyı Aç / Kilitle (F9)")
+            f9_btn.setMinimumHeight(32)
             f9_btn.clicked.connect(self._on_toggle_f9)
             btn_row.addWidget(f9_btn)
+
         btn_row.addStretch(1)
 
-        cancel_btn = QPushButton("Kapat")
-        cancel_btn.clicked.connect(self.close)
         save_btn = QPushButton("Kaydet ve Uygula")
-        save_btn.setDefault(True)
+        save_btn.setMinimumHeight(32)
+        save_btn.setMinimumWidth(140)
+        save_btn.setStyleSheet(
+            "QPushButton { background-color: #126ed2; color: white; font-weight: bold; padding: 4px 14px; border-radius: 4px; }"
+            "QPushButton:hover { background-color: #0e5bb0; }"
+        )
         save_btn.clicked.connect(self._on_save_clicked)
-        btn_row.addWidget(cancel_btn)
         btn_row.addWidget(save_btn)
         root.addLayout(btn_row)
 
         self._populate_from_settings(settings)
+        self.set_translation_running(translation_running)
+
+    @property
+    def is_translation_running(self) -> bool:
+        return self._translation_running
+
+    def set_translation_running(self, running: bool) -> None:
+        """Update button & status banner to match live pipeline running/paused state."""
+        self._translation_running = running
+        if running:
+            self._status_label.setText("● Durum: Çeviri Aktif (Arka planda ekran taranıyor)")
+            self._status_label.setStyleSheet("color: #167c36;")
+            self._toggle_run_btn.setText("⏸ Çeviriyi Durdur")
+            self._toggle_run_btn.setStyleSheet(
+                "QPushButton { background-color: #c93b2b; color: white; font-weight: bold; padding: 4px 12px; border-radius: 4px; }"
+                "QPushButton:hover { background-color: #a82f21; }"
+            )
+        else:
+            self._status_label.setText("○ Durum: Çeviri Durduruldu (Yakalama, OCR ve Overlay kapalı)")
+            self._status_label.setStyleSheet("color: #9e5400;")
+            self._toggle_run_btn.setText("▶ Çeviriyi Başlat")
+            self._toggle_run_btn.setStyleSheet(
+                "QPushButton { background-color: #1b8a3d; color: white; font-weight: bold; padding: 4px 12px; border-radius: 4px; }"
+                "QPushButton:hover { background-color: #146c2f; }"
+            )
+
+    def present(self) -> None:
+        """Show or restore the window from minimized/hidden state and bring to front."""
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def reload_settings(self, settings: AppSettings) -> None:
+        self._settings = settings
+        self._populate_from_settings(settings)
+
+    def force_close(self) -> None:
+        """Destroy/close window on application shutdown without hiding to tray."""
+        self._allow_real_close = True
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._hide_on_close and not self._allow_real_close:
+            event.ignore()
+            self.hide()
+            return
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------ UI builders
 
@@ -446,8 +550,8 @@ class SettingsWindow(QDialog):
         layout.addWidget(routing_group)
 
         tip = QLabel(
-            "İpucu: Oyunların üzerinde şeffaf katmanın görünebilmesi için oyunun görüntü ayarlarından "
-            "<b>Borderless Windowed (Çerçevesiz Pencere)</b> modunu seçin."
+            "İpucu: Oyunun görüntü ayarlarından <b>Borderless Windowed (Çerçevesiz Pencere)</b> modunu seçin. "
+            "Bu pencereyi küçültebilir veya <b>X</b> ile sağ alt Sistem Tepsisine (<b>TR</b> ikonu) gizleyebilirsiniz."
         )
         tip.setWordWrap(True)
         layout.addWidget(tip)
@@ -570,33 +674,33 @@ class SettingsWindow(QDialog):
         self._fps_spin.setValue(s.fps)
         self._font_spin.setValue(s.font_size)
 
-        p = s.providers
+        p = sanitize_providers_config(s.providers)
         nim = p.get("nvidia_nim", {})
-        self._nim_key_edit.setText(str(nim.get("api_key", "")))
-        self._nim_url_edit.setText(str(nim.get("base_url", NVIDIA_NIM_BASE_URL)))
-        self._nim_fast_model_edit.setText(str(nim.get("fast_model", "")))
-        self._nim_model_edit.setText(str(nim.get("model", "nvidia/nemotron-3.5-super-vl-120b-a12b")))
+        self._nim_key_edit.setText(str(nim.get("api_key", "")).strip())
+        self._nim_url_edit.setText(str(nim.get("base_url", NVIDIA_NIM_BASE_URL)).strip())
+        self._nim_fast_model_edit.setText(str(nim.get("fast_model", "")).strip())
+        self._nim_model_edit.setText(str(nim.get("model", "nvidia/nemotron-3.5-super-vl-120b-a12b")).strip())
 
         gem = p.get("gemini", {})
-        self._gemini_key_edit.setText(str(gem.get("api_key", "")))
-        self._gemini_model_edit.setText(str(gem.get("model", "gemini-2.0-flash")))
+        self._gemini_key_edit.setText(str(gem.get("api_key", "")).strip())
+        self._gemini_model_edit.setText(str(gem.get("model", "gemini-2.0-flash")).strip())
 
         oai = p.get("openai", {})
-        self._openai_key_edit.setText(str(oai.get("api_key", "")))
-        self._openai_url_edit.setText(str(oai.get("base_url", OPENAI_DEFAULT_BASE_URL)))
-        self._openai_model_edit.setText(str(oai.get("model", "gpt-4o-mini")))
+        self._openai_key_edit.setText(str(oai.get("api_key", "")).strip())
+        self._openai_url_edit.setText(str(oai.get("base_url", OPENAI_DEFAULT_BASE_URL)).strip())
+        self._openai_model_edit.setText(str(oai.get("model", "gpt-4o-mini")).strip())
 
         claude = p.get("claude", {})
-        self._claude_key_edit.setText(str(claude.get("api_key", "")))
-        self._claude_model_edit.setText(str(claude.get("model", "claude-3-5-haiku-latest")))
+        self._claude_key_edit.setText(str(claude.get("api_key", "")).strip())
+        self._claude_model_edit.setText(str(claude.get("model", "claude-3-5-haiku-latest")).strip())
 
         deepl = p.get("deepl", {})
-        self._deepl_key_edit.setText(str(deepl.get("api_key", "")))
+        self._deepl_key_edit.setText(str(deepl.get("api_key", "")).strip())
 
         ollama = p.get("ollama", {})
         self._ollama_enabled_chk.setChecked(bool(ollama.get("enabled", False)))
-        self._ollama_url_edit.setText(str(ollama.get("base_url", "http://127.0.0.1:11434")))
-        self._ollama_model_edit.setText(str(ollama.get("model", "llama3.1:8b")))
+        self._ollama_url_edit.setText(str(ollama.get("base_url", "http://127.0.0.1:11434")).strip())
+        self._ollama_model_edit.setText(str(ollama.get("model", "llama3.1:8b")).strip())
 
         self._refresh_profile_list(select_profile=s.active_profile)
 
@@ -684,6 +788,7 @@ class SettingsWindow(QDialog):
         return cleaned
 
     def _on_save_clicked(self) -> None:
+        self._save_feedback_label.setText("")
         try:
             glossary = self._parse_glossary_editor()
             profile = validate_profile_name(self._profile_combo.currentText() or DEFAULT_PROFILE)
@@ -709,7 +814,7 @@ class SettingsWindow(QDialog):
                 )
                 return
 
-        selected_ocr = str(self._ocr_engine_combo.currentData() or "winrt")
+        selected_ocr = str(self._ocr_engine_combo.currentData() or "winrt").strip()
         if selected_ocr == "rapidocr" and not is_rapidocr_available():
             QMessageBox.warning(
                 self,
@@ -720,45 +825,47 @@ class SettingsWindow(QDialog):
             selected_ocr = "winrt"
             self._set_combo_by_data(self._ocr_engine_combo, "winrt")
 
+        raw_providers = {
+            "nvidia_nim": {
+                "api_key": self._nim_key_edit.text().strip(),
+                "base_url": nim_url,
+                "fast_model": self._nim_fast_model_edit.text().strip(),
+                "model": self._nim_model_edit.text().strip() or "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            },
+            "gemini": {
+                "api_key": self._gemini_key_edit.text().strip(),
+                "model": self._gemini_model_edit.text().strip() or "gemini-2.0-flash",
+            },
+            "claude": {
+                "api_key": self._claude_key_edit.text().strip(),
+                "model": self._claude_model_edit.text().strip() or "claude-3-5-haiku-latest",
+            },
+            "openai": {
+                "api_key": self._openai_key_edit.text().strip(),
+                "base_url": oai_url,
+                "model": self._openai_model_edit.text().strip() or "gpt-4o-mini",
+            },
+            "deepl": {
+                "api_key": self._deepl_key_edit.text().strip(),
+            },
+            "ollama": {
+                "enabled": self._ollama_enabled_chk.isChecked(),
+                "base_url": ollama_url,
+                "model": self._ollama_model_edit.text().strip() or "llama3.1:8b",
+            },
+        }
+
         new_settings = AppSettings(
             source_lang=self._source_lang_combo.currentText().strip() or "en-US",
-            target_lang=str(self._target_lang_combo.currentData() or "tr"),
+            target_lang=str(self._target_lang_combo.currentData() or "tr").strip(),
             ocr_engine=selected_ocr,
-            color_mode=str(self._color_combo.currentData() or ColorMode.GRAY.value),
-            overlay_style=str(self._style_combo.currentData() or OverlayStyle.BAND.value),
+            color_mode=str(self._color_combo.currentData() or ColorMode.GRAY.value).strip(),
+            overlay_style=str(self._style_combo.currentData() or OverlayStyle.BAND.value).strip(),
             font_size=int(self._font_spin.value()),
             fps=int(self._fps_spin.value()),
-            strategy=str(self._strategy_combo.currentData() or RoutingStrategy.PROGRESSIVE.value),
+            strategy=str(self._strategy_combo.currentData() or RoutingStrategy.PROGRESSIVE.value).strip(),
             active_profile=profile,
-            providers={
-                "nvidia_nim": {
-                    "api_key": self._nim_key_edit.text().strip(),
-                    "base_url": nim_url,
-                    "fast_model": self._nim_fast_model_edit.text().strip(),
-                    "model": self._nim_model_edit.text().strip() or "nvidia/nemotron-3.5-super-vl-120b-a12b",
-                },
-                "gemini": {
-                    "api_key": self._gemini_key_edit.text().strip(),
-                    "model": self._gemini_model_edit.text().strip() or "gemini-2.0-flash",
-                },
-                "claude": {
-                    "api_key": self._claude_key_edit.text().strip(),
-                    "model": self._claude_model_edit.text().strip() or "claude-3-5-haiku-latest",
-                },
-                "openai": {
-                    "api_key": self._openai_key_edit.text().strip(),
-                    "base_url": oai_url,
-                    "model": self._openai_model_edit.text().strip() or "gpt-4o-mini",
-                },
-                "deepl": {
-                    "api_key": self._deepl_key_edit.text().strip(),
-                },
-                "ollama": {
-                    "enabled": self._ollama_enabled_chk.isChecked(),
-                    "base_url": ollama_url,
-                    "model": self._ollama_model_edit.text().strip() or "llama3.1:8b",
-                },
-            },
+            providers=sanitize_providers_config(raw_providers),
         )
 
         try:
@@ -768,26 +875,33 @@ class SettingsWindow(QDialog):
             QMessageBox.critical(self, "Kaydetme Hatası", f"Ayarlar diske yazılamadı:\n{exc}")
             return
 
+        # Reflect stripped inputs back into UI boxes
+        self._populate_from_settings(new_settings)
         self._settings = new_settings
+        self._save_feedback_label.setText("✓ Ayarlar kaydedildi ve uygulandı")
         self.settings_saved.emit(new_settings)
-        self.close()
 
 
 class SystemTrayController(QObject):
-    """System Tray icon providing Settings, F9 Setup Mode toggle, and Exit controls."""
+    """System Tray icon providing Start/Stop toggle, Settings, F9 Setup Mode, and Exit controls."""
 
+    toggle_translation_requested = Signal()
     open_settings_requested = Signal()
     toggle_setup_requested = Signal()
     quit_requested = Signal()
 
-    def __init__(self, parent: QObject | None = None) -> None:
+    def __init__(self, translation_running: bool = True, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._icon = create_app_icon()
         self._tray = QSystemTrayIcon(self._icon, self)
-        self._tray.setToolTip("Gerçek Zamanlı Oyun Altyazı Çevirmeni (F9: Konumlandır)")
 
         self._menu = QMenu()
-        self._act_settings = QAction("Ayarlar...", self._menu)
+        self._act_toggle_run = QAction("", self._menu)
+        self._act_toggle_run.triggered.connect(self.toggle_translation_requested.emit)
+        self._menu.addAction(self._act_toggle_run)
+
+        self._menu.addSeparator()
+        self._act_settings = QAction("Kontrol && Ayarlar...", self._menu)
         self._act_settings.triggered.connect(self.open_settings_requested.emit)
         self._menu.addAction(self._act_settings)
 
@@ -802,6 +916,15 @@ class SystemTrayController(QObject):
 
         self._tray.setContextMenu(self._menu)
         self._tray.activated.connect(self._on_activated)
+        self.set_translation_running(translation_running)
+
+    def set_translation_running(self, running: bool) -> None:
+        if running:
+            self._act_toggle_run.setText("⏸ Çeviriyi Durdur")
+            self._tray.setToolTip("Oyun Altyazı Çevirmeni — Aktif (F9: Konumlandır)")
+        else:
+            self._act_toggle_run.setText("▶ Çeviriyi Başlat")
+            self._tray.setToolTip("Oyun Altyazı Çevirmeni — Durduruldu")
 
     def show(self) -> None:
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -815,5 +938,8 @@ class SystemTrayController(QObject):
         self._tray.hide()
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
             self.open_settings_requested.emit()
