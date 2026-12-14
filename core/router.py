@@ -1,0 +1,548 @@
+"""Multi-API Orchestration: Pre-Router, Progressive Refinement, Bounded Window, Stale Guard & env setup."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum
+
+import httpx
+from rapidfuzz import fuzz
+
+from core.context_manager import ContextManager
+from core.judge import LocalJudge
+from providers.base import BaseProvider, ProviderError, ProviderTier, TranslationCandidate
+from providers.claude_provider import ClaudeProvider
+from providers.deepl_provider import DeepLProvider
+from providers.gemini_provider import GeminiProvider
+from providers.ollama_provider import OllamaProvider
+from providers.openai_provider import (
+    GROQ_BASE_URL, NVIDIA_NIM_BASE_URL, OPENAI_DEFAULT_BASE_URL, OPENROUTER_BASE_URL,
+    OpenAICompatibleProvider,
+)
+
+logger = logging.getLogger(__name__)
+
+REFINEMENT_SIMILARITY_THRESHOLD = 85.0
+DEFAULT_BOUNDED_WINDOW_MS = 175
+SHORT_MAX_WORDS = 6
+STANDARD_MAX_WORDS = 15
+
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+class RoutingStrategy(str, Enum):
+    PROGRESSIVE = "progressive"        # Default: Fast immediate + Strong LLM refinement if <85% similar
+    BOUNDED_WINDOW = "bounded_window"  # First reply starts 150-200ms patience window, then Local Judge
+    SMART_SINGLE = "smart_single"      # Cost-focused: single optimal provider based on Pre-Router
+
+
+class TextComplexity(str, Enum):
+    SHORT = "short"        # 1-6 words without glossary terms
+    STANDARD = "standard"  # 7-15 words without glossary terms
+    COMPLEX = "complex"    # >15 words or contains glossary term
+
+
+@dataclass(frozen=True)
+class RouterOutput:
+    source_text: str
+    translated_text: str
+    provider_name: str
+    strategy: RoutingStrategy
+    complexity: TextComplexity
+    generation_id: int
+    latency_ms: float
+    judge_score: int
+    is_refinement: bool = False
+
+
+OnTranslationUpdate = Callable[[RouterOutput], None]
+
+
+def classify_text(text: str, context: ContextManager | None = None) -> TextComplexity:
+    """Pre-Router: classify subtitle complexity by word count and glossary term presence."""
+    words = [w for w in _WHITESPACE_RE.split(text.strip()) if w]
+    if context is not None and context.has_glossary_term(text):
+        return TextComplexity.COMPLEX
+    if len(words) <= SHORT_MAX_WORDS:
+        return TextComplexity.SHORT
+    if len(words) <= STANDARD_MAX_WORDS:
+        return TextComplexity.STANDARD
+    return TextComplexity.COMPLEX
+
+
+class TranslationRouter:
+    """Multi-API Orchestrator with Stale Guard (generation_id), Pre-Router, and Local Judge."""
+
+    def __init__(
+        self,
+        providers: list[BaseProvider],
+        strategy: RoutingStrategy = RoutingStrategy.PROGRESSIVE,
+        context_manager: ContextManager | None = None,
+        judge: LocalJudge | None = None,
+        bounded_window_ms: int = DEFAULT_BOUNDED_WINDOW_MS,
+        refinement_threshold: float = REFINEMENT_SIMILARITY_THRESHOLD,
+    ) -> None:
+        self._providers = list(providers)
+        self.strategy = strategy
+        self.context = context_manager or ContextManager()
+        self.judge = judge or LocalJudge()
+        self._bounded_window_s = bounded_window_ms / 1000.0
+        self._refinement_threshold = refinement_threshold
+        self._generation_id = 0
+        self._active_tasks: set[asyncio.Task] = set()
+
+    @property
+    def generation_id(self) -> int:
+        return self._generation_id
+
+    @property
+    def providers(self) -> list[BaseProvider]:
+        return list(self._providers)
+
+    def next_generation(self) -> int:
+        """Increment generation_id and cancel any in-flight tasks from older subtitle lines."""
+        self._generation_id += 1
+        for task in list(self._active_tasks):
+            if not task.done():
+                task.cancel()
+        self._active_tasks.clear()
+        return self._generation_id
+
+    def _healthy_providers(self) -> list[BaseProvider]:
+        return [p for p in self._providers if p.is_healthy()]
+
+    def _select_fast_and_strong(
+        self, healthy: list[BaseProvider]
+    ) -> tuple[BaseProvider | None, BaseProvider | None]:
+        fast_list = [p for p in healthy if p.tier is ProviderTier.FAST]
+        ctx_list = [p for p in healthy if p.tier is ProviderTier.CONTEXT]
+        if fast_list and ctx_list:
+            return fast_list[0], ctx_list[0]
+        if len(healthy) >= 2:
+            return healthy[0], healthy[1]
+        if len(healthy) == 1:
+            return healthy[0], None
+        return None, None
+
+    async def translate_subtitle(
+        self,
+        text: str,
+        on_update: OnTranslationUpdate,
+        *,
+        generation_id: int | None = None,
+    ) -> RouterOutput | None:
+        """Route a subtitle through the configured strategy, emitting updates via on_update."""
+        cleaned = text.strip()
+        if not cleaned:
+            return None
+
+        gen_id = self.next_generation() if generation_id is None else generation_id
+        healthy = self._healthy_providers()
+        if not healthy:
+            logger.warning("No healthy translation providers available.")
+            return None
+
+        complexity = classify_text(cleaned, self.context)
+        sys_prompt = self.context.format_system_prompt(cleaned)
+        matched_glossary = self.context.matching_glossary_terms(cleaned)
+
+        # Pre-Router dispatch
+        if self.strategy is RoutingStrategy.SMART_SINGLE:
+            return await self._run_single(
+                cleaned, complexity, sys_prompt, matched_glossary, healthy, gen_id, on_update
+            )
+
+        if complexity is TextComplexity.SHORT and self.strategy is not RoutingStrategy.BOUNDED_WINDOW:
+            fast_only = [p for p in healthy if p.tier is ProviderTier.FAST] or [healthy[0]]
+            return await self._run_single(
+                cleaned, complexity, sys_prompt, matched_glossary, fast_only, gen_id, on_update
+            )
+
+        if self.strategy is RoutingStrategy.BOUNDED_WINDOW:
+            return await self._run_bounded_window(
+                cleaned, complexity, sys_prompt, matched_glossary, healthy, gen_id, on_update
+            )
+
+        return await self._run_progressive(
+            cleaned, complexity, sys_prompt, matched_glossary, healthy, gen_id, on_update
+        )
+
+    def _is_stale(self, gen_id: int) -> bool:
+        return gen_id != self._generation_id
+
+    def _spawn_provider_task(
+        self,
+        provider: BaseProvider,
+        text: str,
+        sys_prompt: str,
+        glossary: dict[str, str],
+    ) -> asyncio.Task[TranslationCandidate]:
+        task = asyncio.create_task(
+            provider.translate(text, system_prompt=sys_prompt, glossary=glossary)
+        )
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
+        return task
+
+    async def _run_single(
+        self,
+        text: str,
+        complexity: TextComplexity,
+        sys_prompt: str,
+        glossary: dict[str, str],
+        healthy: list[BaseProvider],
+        gen_id: int,
+        on_update: OnTranslationUpdate,
+    ) -> RouterOutput | None:
+        if complexity is TextComplexity.SHORT:
+            ordered = sorted(healthy, key=lambda p: 0 if p.tier is ProviderTier.FAST else 1)
+        else:
+            ordered = sorted(healthy, key=lambda p: 0 if p.tier is ProviderTier.CONTEXT else 1)
+
+        for provider in ordered:
+            if self._is_stale(gen_id):
+                return None
+            task = self._spawn_provider_task(provider, text, sys_prompt, glossary)
+            try:
+                cand = await task
+            except (ProviderError, asyncio.CancelledError) as exc:
+                if isinstance(exc, asyncio.CancelledError) or self._is_stale(gen_id):
+                    return None
+                logger.warning("Provider '%s' failed: %s", provider.name, exc)
+                continue
+
+            if self._is_stale(gen_id):
+                return None
+
+            judged = self.judge.score_candidate(text, cand, glossary=glossary)
+            output = RouterOutput(
+                source_text=text,
+                translated_text=cand.text,
+                provider_name=cand.provider_name,
+                strategy=self.strategy,
+                complexity=complexity,
+                generation_id=gen_id,
+                latency_ms=cand.latency_ms,
+                judge_score=judged.score,
+                is_refinement=False,
+            )
+            self.context.record_turn(text, cand.text)
+            on_update(output)
+            return output
+        return None
+
+    async def _run_progressive(
+        self,
+        text: str,
+        complexity: TextComplexity,
+        sys_prompt: str,
+        glossary: dict[str, str],
+        healthy: list[BaseProvider],
+        gen_id: int,
+        on_update: OnTranslationUpdate,
+    ) -> RouterOutput | None:
+        fast_prov, strong_prov = self._select_fast_and_strong(healthy)
+        if fast_prov is None:
+            return None
+        if strong_prov is None:
+            return await self._run_single(
+                text, complexity, sys_prompt, glossary, [fast_prov], gen_id, on_update
+            )
+
+        fast_task = self._spawn_provider_task(fast_prov, text, sys_prompt, glossary)
+        strong_task = self._spawn_provider_task(strong_prov, text, sys_prompt, glossary)
+        pending = {fast_task, strong_task}
+
+        first_done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        if self._is_stale(gen_id):
+            for t in pending:
+                t.cancel()
+            return None
+
+        first_task = next(iter(first_done))
+        first_cand: TranslationCandidate | None = None
+        try:
+            first_cand = first_task.result()
+        except (ProviderError, asyncio.CancelledError) as exc:
+            if isinstance(exc, asyncio.CancelledError) or self._is_stale(gen_id):
+                for t in pending:
+                    t.cancel()
+                return None
+            logger.warning("First provider failed in progressive mode: %s", exc)
+
+        # If strong LLM finished first with a valid result, emit immediately and cancel slow task
+        if first_cand is not None and first_task is strong_task:
+            for t in pending:
+                t.cancel()
+            judged = self.judge.score_candidate(text, first_cand, glossary=glossary)
+            output = RouterOutput(
+                source_text=text,
+                translated_text=first_cand.text,
+                provider_name=first_cand.provider_name,
+                strategy=RoutingStrategy.PROGRESSIVE,
+                complexity=complexity,
+                generation_id=gen_id,
+                latency_ms=first_cand.latency_ms,
+                judge_score=judged.score,
+                is_refinement=False,
+            )
+            self.context.record_turn(text, first_cand.text)
+            on_update(output)
+            return output
+
+        first_output: RouterOutput | None = None
+        if first_cand is not None:
+            judged_fast = self.judge.score_candidate(text, first_cand, glossary=glossary)
+            first_output = RouterOutput(
+                source_text=text,
+                translated_text=first_cand.text,
+                provider_name=first_cand.provider_name,
+                strategy=RoutingStrategy.PROGRESSIVE,
+                complexity=complexity,
+                generation_id=gen_id,
+                latency_ms=first_cand.latency_ms,
+                judge_score=judged_fast.score,
+                is_refinement=False,
+            )
+            self.context.record_turn(text, first_cand.text)
+            on_update(first_output)
+
+        if not pending:
+            return first_output
+
+        remaining_task = next(iter(pending))
+        try:
+            second_cand = await remaining_task
+        except (ProviderError, asyncio.CancelledError) as exc:
+            if not isinstance(exc, asyncio.CancelledError):
+                logger.warning("Second provider failed in progressive mode: %s", exc)
+            return first_output
+
+        if self._is_stale(gen_id):
+            return None
+
+        if first_cand is None:
+            judged_sec = self.judge.score_candidate(text, second_cand, glossary=glossary)
+            output = RouterOutput(
+                source_text=text,
+                translated_text=second_cand.text,
+                provider_name=second_cand.provider_name,
+                strategy=RoutingStrategy.PROGRESSIVE,
+                complexity=complexity,
+                generation_id=gen_id,
+                latency_ms=second_cand.latency_ms,
+                judge_score=judged_sec.score,
+                is_refinement=False,
+            )
+            self.context.record_turn(text, second_cand.text)
+            on_update(output)
+            return output
+
+        # Compare fast and strong outputs with Local Judge + 85% similarity rule
+        winner, _ = self.judge.select_best(
+            text,
+            [first_cand, second_cand],
+            glossary=glossary,
+            is_short_text=(complexity is TextComplexity.SHORT),
+        )
+        similarity = fuzz.ratio(first_cand.text.lower(), second_cand.text.lower())
+        if winner.candidate.provider_name == second_cand.provider_name and similarity < self._refinement_threshold:
+            refined_output = RouterOutput(
+                source_text=text,
+                translated_text=second_cand.text,
+                provider_name=second_cand.provider_name,
+                strategy=RoutingStrategy.PROGRESSIVE,
+                complexity=complexity,
+                generation_id=gen_id,
+                latency_ms=second_cand.latency_ms,
+                judge_score=winner.score,
+                is_refinement=True,
+            )
+            self.context.record_turn(text, second_cand.text)
+            on_update(refined_output)
+            return refined_output
+
+        return first_output
+
+    async def _run_bounded_window(
+        self,
+        text: str,
+        complexity: TextComplexity,
+        sys_prompt: str,
+        glossary: dict[str, str],
+        healthy: list[BaseProvider],
+        gen_id: int,
+        on_update: OnTranslationUpdate,
+    ) -> RouterOutput | None:
+        targets = healthy[:3]
+        tasks = {self._spawn_provider_task(p, text, sys_prompt, glossary) for p in targets}
+        candidates: list[TranslationCandidate] = []
+        pending = set(tasks)
+
+        while pending and not candidates:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            if self._is_stale(gen_id):
+                for t in pending:
+                    t.cancel()
+                return None
+            for t in done:
+                try:
+                    candidates.append(t.result())
+                except (ProviderError, asyncio.CancelledError) as exc:
+                    if not isinstance(exc, asyncio.CancelledError):
+                        logger.warning("Provider failed in bounded window: %s", exc)
+
+        if not candidates:
+            return None
+
+        # First valid reply arrived -> wait bounded patience window (150-200 ms) for others
+        if pending:
+            done_in_window, still_pending = await asyncio.wait(pending, timeout=self._bounded_window_s)
+            for t in still_pending:
+                t.cancel()
+            if self._is_stale(gen_id):
+                return None
+            for t in done_in_window:
+                try:
+                    candidates.append(t.result())
+                except (ProviderError, asyncio.CancelledError):
+                    pass
+
+        if self._is_stale(gen_id):
+            return None
+
+        winner, _ = self.judge.select_best(
+            text,
+            candidates,
+            glossary=glossary,
+            is_short_text=(complexity is TextComplexity.SHORT),
+        )
+        output = RouterOutput(
+            source_text=text,
+            translated_text=winner.candidate.text,
+            provider_name=winner.candidate.provider_name,
+            strategy=RoutingStrategy.BOUNDED_WINDOW,
+            complexity=complexity,
+            generation_id=gen_id,
+            latency_ms=winner.candidate.latency_ms,
+            judge_score=winner.score,
+            is_refinement=False,
+        )
+        self.context.record_turn(text, winner.candidate.text)
+        on_update(output)
+        return output
+
+    async def aclose(self) -> None:
+        self.next_generation()
+        for provider in self._providers:
+            await provider.aclose()
+
+
+def build_providers_from_env(
+    client: httpx.AsyncClient | None = None,
+) -> list[BaseProvider]:
+    """Discover configured providers from environment variables / .env file."""
+    providers: list[BaseProvider] = []
+
+    deepl_key = os.getenv("DEEPL_API_KEY", "").strip()
+    if deepl_key:
+        providers.append(DeepLProvider(api_key=deepl_key, client=client))
+
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    if groq_key:
+        groq_model = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant").strip()
+        providers.append(
+            OpenAICompatibleProvider(
+                api_key=groq_key,
+                model=groq_model,
+                base_url=GROQ_BASE_URL,
+                name="groq",
+                tier=ProviderTier.FAST,
+                client=client,
+            )
+        )
+
+    nim_key = os.getenv("NVIDIA_NIM_API_KEY", "").strip()
+    if nim_key:
+        nim_base = os.getenv("NVIDIA_NIM_BASE_URL", NVIDIA_NIM_BASE_URL).strip()
+        nim_fast_model = os.getenv("NVIDIA_NIM_FAST_MODEL", "").strip()
+        nim_model = os.getenv("NVIDIA_NIM_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b").strip()
+
+        def _nim_extra(model_name: str) -> dict[str, object] | None:
+            if "nemotron" in model_name.lower():
+                return {"chat_template_kwargs": {"enable_thinking": False}}
+            return None
+
+        if nim_fast_model:
+            providers.append(
+                OpenAICompatibleProvider(
+                    api_key=nim_key,
+                    model=nim_fast_model,
+                    base_url=nim_base,
+                    name="nvidia-nim-fast",
+                    tier=ProviderTier.FAST,
+                    client=client,
+                    extra_body=_nim_extra(nim_fast_model),
+                )
+            )
+        providers.append(
+            OpenAICompatibleProvider(
+                api_key=nim_key,
+                model=nim_model,
+                base_url=nim_base,
+                name="nvidia-nim",
+                tier=ProviderTier.CONTEXT,
+                client=client,
+                extra_body=_nim_extra(nim_model),
+            )
+        )
+
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if gemini_key:
+        gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
+        providers.append(GeminiProvider(api_key=gemini_key, model=gemini_model, client=client))
+
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if openai_key:
+        openai_base = os.getenv("OPENAI_BASE_URL", OPENAI_DEFAULT_BASE_URL).strip()
+        openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+        providers.append(
+            OpenAICompatibleProvider(
+                api_key=openai_key,
+                model=openai_model,
+                base_url=openai_base,
+                name="openai",
+                tier=ProviderTier.CONTEXT,
+                client=client,
+            )
+        )
+
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if openrouter_key:
+        or_model = os.getenv("OPENROUTER_MODEL", "google/gemini-2.0-flash-001").strip()
+        providers.append(
+            OpenAICompatibleProvider(
+                api_key=openrouter_key,
+                model=or_model,
+                base_url=OPENROUTER_BASE_URL,
+                name="openrouter",
+                tier=ProviderTier.CONTEXT,
+                client=client,
+            )
+        )
+
+    claude_key = os.getenv("CLAUDE_API_KEY", "").strip() or os.getenv("ANTHROPIC_API_KEY", "").strip()
+    if claude_key:
+        claude_model = os.getenv("CLAUDE_MODEL", "claude-3-5-haiku-latest").strip()
+        providers.append(ClaudeProvider(api_key=claude_key, model=claude_model, client=client))
+
+    if os.getenv("OLLAMA_ENABLED", "").strip().lower() in ("1", "true", "yes"):
+        ollama_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
+        ollama_model = os.getenv("OLLAMA_MODEL", "llama3.1:8b").strip()
+        providers.append(OllamaProvider(model=ollama_model, base_url=ollama_url, client=client))
+
+    return providers

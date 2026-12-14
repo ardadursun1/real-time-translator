@@ -40,15 +40,20 @@ import time  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 import qasync  # noqa: E402
+from dotenv import load_dotenv  # noqa: E402
 from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from core.capture import CaptureError, Region, RegionCapture  # noqa: E402
+from core.context_manager import ContextManager  # noqa: E402
 from core.debounce import (  # noqa: E402
     DebounceConfig, LineInterrupted, ScreenCleared, SegmentReady, SubtitleDebouncer,
 )
 from core.ocr.winrt_ocr import OcrUnavailableError, WinRtOcr, available_languages  # noqa: E402
 from core.preprocess import ColorMode, PreprocessConfig, preprocess  # noqa: E402
+from core.router import (  # noqa: E402
+    RouterOutput, RoutingStrategy, TranslationRouter, build_providers_from_env,
+)
 from core.zero_cost_filter import DEFAULT_PROFILE, ZeroCostFilter  # noqa: E402
 from ui.overlay import OverlayStyle, SubtitleOverlay  # noqa: E402
 from ui.region_selector import (  # noqa: E402
@@ -87,7 +92,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--profile", default=DEFAULT_PROFILE,
-        help=f"Game profile name for isolated SQLite cache. Default: {DEFAULT_PROFILE}",
+        help=f"Game profile name for isolated SQLite cache & glossary. Default: {DEFAULT_PROFILE}",
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=[s.value for s in RoutingStrategy],
+        default=RoutingStrategy.PROGRESSIVE.value,
+        help="Multi-API execution strategy. Default: progressive",
     )
     parser.add_argument("--setup", action="store_true", help="Start directly in F9 Setup Mode.")
     parser.add_argument("--no-overlay", action="store_true", help="Disable the visual overlay (console only).")
@@ -148,6 +159,8 @@ def handle_events(
     events: list,
     overlay: SubtitleOverlay | None,
     zero_cost: ZeroCostFilter,
+    router: TranslationRouter,
+    bg_tasks: set[asyncio.Task],
 ) -> None:
     for event in events:
         if isinstance(event, SegmentReady):
@@ -159,17 +172,40 @@ def handle_events(
                     f"{event.text} -> {display_text}",
                     flush=True,
                 )
+                if overlay is not None:
+                    overlay.set_text(display_text)
+                router.context.record_turn(event.text, display_text)
+            elif router.providers:
+                def _on_router_update(out: RouterOutput) -> None:
+                    tag = "REFINE" if out.is_refinement else "API"
+                    print(
+                        f"[{tag}:{out.provider_name} {out.latency_ms:.0f}ms "
+                        f"score={out.judge_score} gen={out.generation_id}] "
+                        f"{out.source_text} -> {out.translated_text}",
+                        flush=True,
+                    )
+                    if overlay is not None:
+                        overlay.set_text(out.translated_text)
+                    zero_cost.learn(out.source_text, out.translated_text)
+
+                task = asyncio.create_task(
+                    router.translate_subtitle(event.text, on_update=_on_router_update)
+                )
+                bg_tasks.add(task)
+                task.add_done_callback(bg_tasks.discard)
             else:
                 display_text = event.full_text if not event.early else event.text
                 print(f"[API_PENDING] {event.text}", flush=True)
-            if overlay is not None:
-                overlay.set_text(display_text)
+                if overlay is not None:
+                    overlay.set_text(display_text)
             logger.debug("segment line=%d early=%s full=%r", event.line_id, event.early, event.full_text)
         elif isinstance(event, LineInterrupted):
+            router.next_generation()
             if overlay is not None:
                 overlay.clear_text()
             logger.debug("line %d interrupted", event.line_id)
         elif isinstance(event, ScreenCleared):
+            router.next_generation()
             if overlay is not None:
                 overlay.clear_text()
             logger.debug("screen cleared (line %d)", event.line_id)
@@ -241,6 +277,23 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
         stable_ms=args.stable_ms, grace_ms=args.grace_ms, early_commit=not args.no_early_commit,
     ))
     zero_cost = ZeroCostFilter(game_profile=args.profile)
+    context_mgr = ContextManager(game_profile=args.profile)
+    providers = build_providers_from_env()
+    router = TranslationRouter(
+        providers=providers,
+        strategy=RoutingStrategy(args.strategy),
+        context_manager=context_mgr,
+    )
+    bg_tasks: set[asyncio.Task] = set()
+    if providers:
+        logger.info(
+            "TranslationRouter ready: strategy=%s providers=%s",
+            args.strategy, [p.name for p in providers],
+        )
+    else:
+        logger.warning(
+            "No API keys found in environment/.env; non-cached lines will log [API_PENDING]."
+        )
 
     def grab_and_preprocess():
         frame = capture.grab_if_changed()
@@ -278,7 +331,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                     text = None
                 stats.record_frame((time.perf_counter() - started) * 1000)
                 events = debouncer.tick(loop.time()) if text is None else debouncer.update(text, loop.time())
-            handle_events(events, overlay, zero_cost)
+            handle_events(events, overlay, zero_cost, router, bg_tasks)
             stats.maybe_log()
 
             next_deadline += interval
@@ -291,6 +344,9 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             except asyncio.TimeoutError:
                 pass
     finally:
+        for t in list(bg_tasks):
+            t.cancel()
+        await router.aclose()
         zero_cost.close()
         if hotkey is not None:
             hotkey.unregister()
@@ -314,6 +370,7 @@ def configure_logging(verbose: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv()
     args = parse_args(sys.argv[1:] if argv is None else argv)
     configure_logging(args.verbose)
 
