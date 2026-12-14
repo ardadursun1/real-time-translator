@@ -352,6 +352,38 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         finally:
             zero_cost.close()
 
+    def test_no_local_variable_shadows_i18n_t_function(self) -> None:
+        """Guard against UnboundLocalError caused by assigning 't' inside functions calling t(...)."""
+        import ast
+
+        checked_files = (
+            Path("main.py"),
+            Path("ui/settings_window.py"),
+            Path("ui/region_selector.py"),
+        )
+        for path in checked_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    calls_t = any(
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Name)
+                        and sub.func.id == "t"
+                        for sub in ast.walk(node)
+                    )
+                    if not calls_t:
+                        continue
+                    assigned_names = {
+                        sub.id
+                        for sub in ast.walk(node)
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store)
+                    }
+                    self.assertNotIn(
+                        "t",
+                        assigned_names,
+                        f"Local variable 't' shadows i18n t() in {path}:{node.name}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

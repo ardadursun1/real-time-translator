@@ -590,8 +590,8 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             except asyncio.TimeoutError:
                 pass
     finally:
-        for t in list(bg_tasks):
-            t.cancel()
+        for bg_task in list(bg_tasks):
+            bg_task.cancel()
         await router.aclose()
         zero_cost.close()
         if settings_win is not None:
