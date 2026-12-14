@@ -16,6 +16,7 @@ from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from core.capture import CaptureError, Region, monitor_bounds
+from core.i18n import get_i18n, t
 from ui.overlay import (
     OverlayStyle, apply_overlay_win32_flags, find_qscreen_for_monitor, move_widget_physical,
 )
@@ -291,6 +292,11 @@ class DraggableBox(QWidget):
     def region(self) -> Region:
         return self._region
 
+    def set_labels(self, title: str, subtitle: str) -> None:
+        self._title = title
+        self._subtitle = subtitle
+        self.update()
+
     def set_region(self, region: Region, monitor_index: int | None = None) -> None:
         if monitor_index is not None:
             self._monitor_index = monitor_index
@@ -447,21 +453,29 @@ class RegionSelectorController:
         self._setup_active = False
 
         self.ocr_box = DraggableBox(
-            title="OCR OKUMA KUTUSU",
-            subtitle="Altyazının çıktığı alan (F9: Kilitle & Kaydet)",
+            title=t("selector.ocr_title"),
+            subtitle=t("selector.ocr_subtitle"),
             border_color=QColor(0, 210, 255),
             fill_color=QColor(0, 180, 255, 45),
             region=settings.ocr_region,
             monitor_index=settings.monitor,
         )
         self.overlay_box = DraggableBox(
-            title="ÇEVİRİ GÖSTERİM KUTUSU",
-            subtitle="Türkçe çevirinin görüneceği alan (Üst üste konulabilir)",
+            title=t("selector.overlay_title"),
+            subtitle=t("selector.overlay_subtitle"),
             border_color=QColor(70, 240, 130),
             fill_color=QColor(40, 200, 100, 45),
             region=settings.overlay_region,
             monitor_index=settings.monitor,
         )
+        get_i18n().subscribe(self._on_language_changed)
+
+    def _on_language_changed(self, _lang: str) -> None:
+        self.retranslate_ui()
+
+    def retranslate_ui(self) -> None:
+        self.ocr_box.set_labels(t("selector.ocr_title"), t("selector.ocr_subtitle"))
+        self.overlay_box.set_labels(t("selector.overlay_title"), t("selector.overlay_subtitle"))
 
     @property
     def is_setup_mode(self) -> bool:
@@ -517,5 +531,6 @@ class RegionSelectorController:
         self._on_commit(self._settings)
 
     def close(self) -> None:
+        get_i18n().unsubscribe(self._on_language_changed)
         self.ocr_box.close()
         self.overlay_box.close()

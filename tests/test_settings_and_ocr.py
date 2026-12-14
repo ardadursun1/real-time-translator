@@ -14,18 +14,23 @@ from PySide6.QtWidgets import QApplication
 
 from core.capture import Region
 from core.debounce import SegmentReady
+from core.i18n import get_language, resolve_locales_dir, resolve_ui_language, set_language, t
 from core.ocr import OcrUnavailableError, RapidOcrEngine, create_ocr_engine, is_rapidocr_available
 from core.router import TranslationRouter, build_providers_from_settings
 from core.zero_cost_filter import ZeroCostFilter
 from main import (
-    OVERLAY_WARN_ERROR,
-    OVERLAY_WARN_NO_KEY,
+    INITIAL_TRANSLATION_RUNNING,
     configure_logging,
     handle_events,
 )
 from providers.base import BaseProvider, ProviderError, ProviderTier
 from ui.overlay import OverlayStyle, SubtitleOverlay
-from ui.region_selector import LayoutSettings, load_layout_settings, save_layout_settings
+from ui.region_selector import (
+    LayoutSettings,
+    RegionSelectorController,
+    load_layout_settings,
+    save_layout_settings,
+)
 from ui.settings_window import (
     AppSettings,
     SettingsWindow,
@@ -69,9 +74,88 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         self.base = Path(self._tmp.name)
         self.settings_path = self.base / "user_settings.json"
         self.profiles_dir = self.base / "profiles"
+        set_language("tr")
 
     def tearDown(self) -> None:
+        set_language("auto")
         self._tmp.cleanup()
+
+    def test_locale_catalogs_have_identical_keys_and_auto_detection_works(self) -> None:
+        locales_dir = resolve_locales_dir()
+        en_data = json.loads((locales_dir / "en.json").read_text(encoding="utf-8"))
+        tr_data = json.loads((locales_dir / "tr.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(en_data.keys()), set(tr_data.keys()))
+
+        # System locale auto-detection: Turkish OS -> 'tr', all other OS locales -> 'en'
+        self.assertEqual(resolve_ui_language("auto", system_locale_name="tr_TR"), "tr")
+        self.assertEqual(resolve_ui_language(None, system_locale_name="tr-TR"), "tr")
+        self.assertEqual(resolve_ui_language("auto", system_locale_name="en_US"), "en")
+        self.assertEqual(resolve_ui_language("auto", system_locale_name="de_DE"), "en")
+        self.assertEqual(resolve_ui_language("auto", system_locale_name="ja_JP"), "en")
+
+        # Explicit override ignores OS locale
+        self.assertEqual(resolve_ui_language("en", system_locale_name="tr_TR"), "en")
+        self.assertEqual(resolve_ui_language("tr", system_locale_name="en_US"), "tr")
+
+    def test_live_language_switching_updates_window_tray_and_selector_without_restart(self) -> None:
+        set_language("en")
+        layout = LayoutSettings(
+            monitor=0,
+            ocr_region=Region(100, 700, 800, 100),
+            overlay_region=Region(100, 580, 800, 100),
+        )
+        win = SettingsWindow(
+            settings=AppSettings(ui_language="en"),
+            settings_path=self.settings_path,
+            profiles_dir=self.profiles_dir,
+        )
+        tray = SystemTrayController()
+        selector = RegionSelectorController(layout, on_commit=lambda _: None, settings_path=self.settings_path)
+
+        try:
+            self.assertEqual(get_language(), "en")
+            self.assertIn("Start Translation", win._toggle_run_btn.text())
+            self.assertIn("Start Translation", tray._act_toggle_run.text())
+            self.assertEqual(selector.ocr_box._title, "OCR READING BOX")
+
+            # Switch UI language ComboBox to Turkish ('tr') live
+            idx_tr = win._ui_lang_combo.findData("tr")
+            win._ui_lang_combo.setCurrentIndex(idx_tr)
+
+            self.assertEqual(get_language(), "tr")
+            self.assertIn("Çeviriyi Başlat", win._toggle_run_btn.text())
+            self.assertIn("Çeviriyi Başlat", tray._act_toggle_run.text())
+            self.assertEqual(selector.ocr_box._title, "OCR OKUMA KUTUSU")
+
+            # Save persists ui_language="tr" to user_settings.json
+            win._on_save_clicked()
+            reloaded = load_app_settings(self.settings_path)
+            self.assertEqual(reloaded.ui_language, "tr")
+        finally:
+            selector.close()
+            tray.close()
+            win.force_close()
+
+    def test_paused_startup_by_default(self) -> None:
+        self.assertFalse(INITIAL_TRANSLATION_RUNNING)
+        set_language("en")
+        win = SettingsWindow(
+            settings=AppSettings(ui_language="en"),
+            settings_path=self.settings_path,
+            profiles_dir=self.profiles_dir,
+        )
+        tray = SystemTrayController()
+        ov = SubtitleOverlay(Region(100, 100, 500, 90), 0, OverlayStyle.BAND, visible=INITIAL_TRANSLATION_RUNNING)
+        try:
+            self.assertFalse(win.is_translation_running)
+            self.assertIn("Stopped", win._status_label.text())
+            self.assertIn("Start Translation", win._toggle_run_btn.text())
+            self.assertIn("Start Translation", tray._act_toggle_run.text())
+            self.assertFalse(ov.isVisible())
+        finally:
+            ov.close()
+            tray.close()
+            win.force_close()
 
     def test_profile_name_validation_blocks_path_traversal(self) -> None:
         self.assertEqual(validate_profile_name("elden_ring-1"), "elden_ring-1")
@@ -89,6 +173,7 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         save_layout_settings(layout, self.settings_path)
 
         cfg = AppSettings(
+            ui_language=" en ",
             source_lang="  en-US ",
             target_lang=" tr ",
             ocr_engine="winrt",
@@ -99,7 +184,6 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
             strategy="bounded_window",
             active_profile="witcher3",
         )
-        # Paste whitespace around key, URL, and model; leave gemini blank ("   ") to test .env fallback
         cfg.providers["nvidia_nim"]["api_key"] = "  nvapi-unit-test-dummy \n"
         cfg.providers["nvidia_nim"]["base_url"] = "  https://integrate.api.nvidia.com/v1  "
         cfg.providers["nvidia_nim"]["model"] = "  nvidia/nemotron-3.5-super-vl-120b-a12b \t"
@@ -108,6 +192,7 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
 
         reloaded_cfg = load_app_settings(self.settings_path)
         reloaded_layout = load_layout_settings(self.settings_path)
+        self.assertEqual(reloaded_cfg.ui_language, "en")
         self.assertEqual(reloaded_cfg.source_lang, "en-US")
         self.assertEqual(reloaded_cfg.target_lang, "tr")
         self.assertEqual(reloaded_cfg.providers["nvidia_nim"]["api_key"], "nvapi-unit-test-dummy")
@@ -167,7 +252,8 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
             engine.close()
 
     def test_settings_window_taskbar_flags_close_exit_and_paused_overlay_stay_hidden(self) -> None:
-        initial = AppSettings()
+        set_language("tr")
+        initial = AppSettings(ui_language="tr")
         win = SettingsWindow(
             settings=initial,
             translation_running=True,
@@ -176,13 +262,11 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         )
         tray = SystemTrayController(translation_running=True)
 
-        # Window must have standard Window + Minimize + Close flags for Taskbar & Alt+Tab
         flags = win.windowFlags()
         self.assertTrue(bool(flags & Qt.WindowType.Window))
         self.assertTrue(bool(flags & Qt.WindowType.WindowMinimizeButtonHint))
         self.assertTrue(bool(flags & Qt.WindowType.WindowCloseButtonHint))
 
-        # Start/Stop state synchronization across Window & Tray
         toggled: list[int] = []
         win.toggle_translation_requested.connect(lambda: toggled.append(1))
         win._toggle_run_btn.click()
@@ -194,7 +278,6 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Başlat", win._toggle_run_btn.text())
         self.assertIn("Başlat", tray._act_toggle_run.text())
 
-        # Hidden overlay (paused state) must stay hidden even when F9 selector updates its region
         ov = SubtitleOverlay(Region(100, 100, 500, 90), 0, OverlayStyle.BAND)
         ov.hide()
         self.assertFalse(ov.isVisible())
@@ -202,7 +285,6 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ov.isVisible())
         ov.close()
 
-        # Save settings keeps window open and strips pasted API keys
         saved_events: list[AppSettings] = []
         win.settings_saved.connect(saved_events.append)
         win.show()
@@ -215,7 +297,6 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(saved_events), 1)
         self.assertEqual(saved_events[0].providers["nvidia_nim"]["api_key"], "nvapi-trimmed")
 
-        # Clicking X (close) emits window_closed to terminate the full application cleanly
         closed_signals: list[int] = []
         win.window_closed.connect(lambda: closed_signals.append(1))
         win.close()
@@ -240,21 +321,24 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         )
 
         try:
-            # Case 1: No providers configured -> [API Anahtarı Gerekli — Ayarları Aç]
+            # Verify localized warning in English first, then Turkish
+            set_language("en")
             empty_router = TranslationRouter(providers=[])
             handle_events([event], overlay, zero_cost, empty_router, bg_tasks)  # type: ignore[arg-type]
-            self.assertEqual(overlay.last_text, OVERLAY_WARN_NO_KEY)
+            self.assertEqual(overlay.last_text, "[API Key Required — Open Settings]")
 
-            # Case 2: All providers fail -> [Çeviri Hatası] and logged to app.log
+            set_language("tr")
+            handle_events([event], overlay, zero_cost, empty_router, bg_tasks)  # type: ignore[arg-type]
+            self.assertEqual(overlay.last_text, t("overlay.warn_no_key"))
+
             broken_prov = _AlwaysFailProvider()
             failing_router = TranslationRouter(providers=[broken_prov])
             handle_events([event], overlay, zero_cost, failing_router, bg_tasks)  # type: ignore[arg-type]
             if bg_tasks:
                 await asyncio.gather(*list(bg_tasks))
-            self.assertEqual(overlay.last_text, OVERLAY_WARN_ERROR)
+            self.assertEqual(overlay.last_text, t("overlay.warn_error"))
             await failing_router.aclose()
 
-            # Flush & close file handlers before TempDir cleanup on Windows
             import logging
 
             for h in list(logging.getLogger().handlers):

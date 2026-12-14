@@ -6,6 +6,11 @@ import sys
 from pathlib import Path
 
 SPEC_FILE = Path("real_time_translator.spec")
+REQUIRED_BUNDLED_ASSETS = (
+    Path("config/default_actions.json"),
+    Path("config/locales/en.json"),
+    Path("config/locales/tr.json"),
+)
 FORBIDDEN_BUNDLED_FILES = (
     Path(".env"),
     Path("config/user_settings.json"),
@@ -23,9 +28,10 @@ def main() -> int:
         print(f"Error: {SPEC_FILE} not found. Run this script from the repository root.", file=sys.stderr)
         return 1
 
-    if not Path("config/default_actions.json").is_file():
-        print("Error: config/default_actions.json is missing.", file=sys.stderr)
-        return 1
+    for asset in REQUIRED_BUNDLED_ASSETS:
+        if not asset.is_file():
+            print(f"Error: required asset {asset} is missing.", file=sys.stderr)
+            return 1
 
     try:
         import PyInstaller.__main__ as pyi_main  # type: ignore[import-not-found]
@@ -39,6 +45,9 @@ def main() -> int:
         return 2
 
     spec_text = SPEC_FILE.read_text(encoding="utf-8")
+    if "config/locales" not in spec_text:
+        print("Error: config/locales must be included in real_time_translator.spec datas!", file=sys.stderr)
+        return 1
     for secret_path in FORBIDDEN_BUNDLED_FILES:
         for token in (secret_path.as_posix(), str(secret_path)):
             if f'"{token}"' in spec_text or f"'{token}'" in spec_text:

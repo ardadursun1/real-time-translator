@@ -60,6 +60,7 @@ from core.context_manager import ContextManager  # noqa: E402
 from core.debounce import (  # noqa: E402
     DebounceConfig, LineInterrupted, ScreenCleared, SegmentReady, SubtitleDebouncer,
 )
+from core.i18n import set_language, t  # noqa: E402
 from core.ocr import (  # noqa: E402
     BaseOCR, OcrUnavailableError, WinRtOcr, available_languages, create_ocr_engine,
 )
@@ -81,8 +82,7 @@ from ui.settings_window import (  # noqa: E402
 logger = logging.getLogger("translator")
 
 APP_LOG_PATH = Path("data/app.log")
-OVERLAY_WARN_NO_KEY = "[API Anahtarı Gerekli — Ayarları Aç]"
-OVERLAY_WARN_ERROR = "[Çeviri Hatası]"
+INITIAL_TRANSLATION_RUNNING = False
 
 MIN_FPS, MAX_FPS = 1, 30
 STATS_INTERVAL_S = 5.0
@@ -232,7 +232,7 @@ def handle_events(
                         )
                         _console_print(f"[TRANSLATION_ERROR gen={expected_gen}] {source_line}")
                         if overlay is not None:
-                            overlay.set_text(OVERLAY_WARN_ERROR)
+                            overlay.set_text(t("overlay.warn_error"))
 
                 task = asyncio.create_task(_translate_and_guard(event.text, gen_id))
                 bg_tasks.add(task)
@@ -244,7 +244,7 @@ def handle_events(
                 )
                 _console_print(f"[NO_API_KEY] {event.text}")
                 if overlay is not None and is_running():
-                    overlay.set_text(OVERLAY_WARN_NO_KEY)
+                    overlay.set_text(t("overlay.warn_no_key"))
             logger.debug("segment line=%d early=%s full=%r", event.line_id, event.early, event.full_text)
         elif isinstance(event, LineInterrupted):
             router.next_generation()
@@ -300,10 +300,11 @@ def _init_ocr_with_fallback(engine_name: str, source_lang: str | None) -> BaseOC
 
 async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asyncio.Event) -> int:
     loop = asyncio.get_running_loop()
-    first_run = not DEFAULT_SETTINGS_PATH.is_file() and args.roi_region is None
 
     app_cfg = load_app_settings()
     cli_modified = _apply_cli_overrides(app_cfg, args)
+    active_ui_lang = set_language(app_cfg.ui_language)
+    logger.info("UI language initialized: preference=%s active=%s", app_cfg.ui_language, active_ui_lang)
 
     layout = load_layout_settings(
         monitor_override=args.monitor,
@@ -333,7 +334,8 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
     tray: SystemTrayController | None = None
     settings_win: SettingsWindow | None = None
 
-    translation_running = True
+    # GUI mode starts paused by design until user clicks Start Translation (CLI --no-overlay runs immediately)
+    translation_running = bool(args.no_overlay) or INITIAL_TRANSLATION_RUNNING
     pending_ocr_region: list[Region] = []
     pending_settings: list[AppSettings] = []
     pending_detector_reset = False
@@ -372,6 +374,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             monitor_index=layout.monitor,
             style=OverlayStyle(app_cfg.overlay_style),
             font_size=app_cfg.font_size,
+            visible=translation_running,
         )
 
         def on_layout_committed(new_layout: LayoutSettings) -> None:
@@ -407,7 +410,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                     overlay.clear_text()
                     overlay.show()
                     if selector is not None and selector.is_setup_mode:
-                        overlay.set_text("Kurulum Modu (F9): Kutuları konumlandırıp tekrar F9'a basın")
+                        overlay.set_text(t("overlay.setup_hint"))
                 logger.info("Translation pipeline RESUMED by user.")
 
             if settings_win is not None:
@@ -425,7 +428,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             if overlay is not None:
                 overlay.set_region(selector.overlay_box.region, selector.settings.monitor)
                 if in_setup and translation_running:
-                    overlay.set_text("Kurulum Modu (F9): Kutuları konumlandırıp tekrar F9'a basın")
+                    overlay.set_text(t("overlay.setup_hint"))
                 elif not translation_running:
                     overlay.clear_text()
                     overlay.hide()
@@ -460,7 +463,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
         tray.quit_requested.connect(stop.set)
         tray.show()
 
-        if args.setup or first_run:
+        if args.setup:
             on_f9_pressed()
         if not args.minimized or args.settings:
             settings_win.present()
@@ -468,8 +471,8 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
     interval = 1.0 / app_cfg.fps
     stats = PipelineStats()
     logger.info(
-        "Scanning at %d fps (F9: Setup/Game mode, System Tray: Settings/Pause/Exit).",
-        app_cfg.fps,
+        "Pipeline initialized (running=%s, target_fps=%d, F9: positioner, Tray: controls).",
+        translation_running, app_cfg.fps,
     )
     next_deadline = loop.time()
     try:
@@ -528,11 +531,12 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                     app_cfg.fps, ocr.name, app_cfg.strategy, app_cfg.active_profile,
                     [p.name for p in new_providers],
                 )
+                set_language(new_cfg.ui_language)
                 if tray is not None:
+                    providers_label = ", ".join(p.name for p in new_providers) or t("tray.no_providers")
                     tray.notify(
-                        "Ayarlar Uygulandı",
-                        f"Profil: {app_cfg.active_profile} | Aktif Sağlayıcılar: "
-                        f"{', '.join(p.name for p in new_providers) or 'Yok (API Anahtarı Gerekli)'}",
+                        t("tray.notify_applied_title"),
+                        t("tray.notify_applied_msg", profile=app_cfg.active_profile, providers=providers_label),
                     )
 
             if not translation_running:

@@ -159,6 +159,7 @@ class SubtitleOverlay(QWidget):
         style: OverlayStyle = OverlayStyle.BAND,
         font_family: str = "Segoe UI",
         font_size: int = 20,
+        visible: bool = True,
     ) -> None:
         super().__init__(None)
         self._region = region
@@ -182,7 +183,8 @@ class SubtitleOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
-        self.show()
+        if visible:
+            self.show()
         self.set_region(region, monitor_index)
         self._enforce_native_flags()
 

@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.context_manager import PROFILES_DIR
+from core.i18n import UI_LANGUAGE_OPTIONS, get_i18n, set_language, t
 from core.ocr import available_languages, is_rapidocr_available
 from core.preprocess import ColorMode
 from core.router import RoutingStrategy, _is_safe_endpoint_url
@@ -105,6 +106,7 @@ def sanitize_providers_config(raw_providers: dict[str, dict] | None) -> dict[str
 
 @dataclass
 class AppSettings:
+    ui_language: str = "auto"
     source_lang: str = "en-US"
     target_lang: str = "tr"
     ocr_engine: str = "winrt"
@@ -121,9 +123,7 @@ def validate_profile_name(name: str) -> str:
     """Validate game profile identifier and block path traversal characters."""
     cleaned = name.strip()
     if not _PROFILE_NAME_RE.match(cleaned):
-        raise ValueError(
-            "Profil adı yalnızca harf, rakam, tire (-) ve alt çizgi (_) içerebilir (1-40 karakter)."
-        )
+        raise ValueError(t("err.profile_name_invalid"))
     return cleaned
 
 
@@ -187,7 +187,7 @@ def save_profile_glossary_dict(
 def delete_game_profile(profile: str, profiles_dir: Path = PROFILES_DIR) -> bool:
     safe_name = validate_profile_name(profile)
     if safe_name == DEFAULT_PROFILE:
-        raise ValueError("Varsayılan (default) profil silinemez.")
+        raise ValueError(t("dialog.default_cannot_delete"))
     profile_path = profiles_dir / f"{safe_name}.json"
     if profile_path.is_file():
         profile_path.unlink()
@@ -224,6 +224,9 @@ def load_app_settings(path: Path = DEFAULT_SETTINGS_PATH) -> AppSettings:
     if not isinstance(raw, dict):
         return settings
 
+    raw_ui_lang = str(raw.get("ui_language", "") or "").strip().lower()
+    if raw_ui_lang in UI_LANGUAGE_OPTIONS:
+        settings.ui_language = raw_ui_lang
     if isinstance(raw.get("source_lang"), str) and raw["source_lang"].strip():
         settings.source_lang = raw["source_lang"].strip()
     if isinstance(raw.get("target_lang"), str) and raw["target_lang"].strip():
@@ -265,9 +268,13 @@ def save_app_settings(settings: AppSettings, path: Path = DEFAULT_SETTINGS_PATH)
 
     clean_providers = sanitize_providers_config(settings.providers)
     settings.providers = clean_providers
+    ui_lang = settings.ui_language.strip().lower()
+    if ui_lang not in UI_LANGUAGE_OPTIONS:
+        ui_lang = "auto"
 
     existing.update(
         {
+            "ui_language": ui_lang,
             "source_lang": settings.source_lang.strip() or "en-US",
             "target_lang": settings.target_lang.strip() or "tr",
             "ocr_engine": settings.ocr_engine.strip() or "winrt",
@@ -305,32 +312,38 @@ def create_app_icon(size: int = 64) -> QIcon:
     return QIcon(pixmap)
 
 
-def _make_secret_input(initial_value: str, env_var_hint: str) -> tuple[QWidget, QLineEdit]:
-    """Create a masked password QLineEdit with a Show/Hide toggle button."""
-    container = QWidget()
-    layout = QHBoxLayout(container)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(6)
+class _SecretField(QWidget):
+    """Password input paired with a localizable Show/Hide button."""
 
-    edit = QLineEdit(initial_value.strip())
-    edit.setEchoMode(QLineEdit.EchoMode.Password)
-    if os.getenv(env_var_hint, "").strip() and not initial_value.strip():
-        edit.setPlaceholderText(f".env ({env_var_hint}) üzerinden aktif — boş bırakırsanız .env korunur")
-    else:
-        edit.setPlaceholderText("API anahtarınızı girin (boşluklar otomatik temizlenir)")
+    def __init__(self, initial_value: str, env_var_hint: str) -> None:
+        super().__init__()
+        self._env_var_hint = env_var_hint
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
 
-    toggle_btn = QPushButton("Göster")
-    toggle_btn.setCheckable(True)
-    toggle_btn.setFixedWidth(64)
+        self.edit = QLineEdit(initial_value.strip())
+        self.edit.setEchoMode(QLineEdit.EchoMode.Password)
 
-    def _on_toggle(checked: bool) -> None:
-        edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
-        toggle_btn.setText("Gizle" if checked else "Göster")
+        self.toggle_btn = QPushButton()
+        self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setFixedWidth(72)
+        self.toggle_btn.toggled.connect(self._on_toggled)
 
-    toggle_btn.toggled.connect(_on_toggle)
-    layout.addWidget(edit, 1)
-    layout.addWidget(toggle_btn)
-    return container, edit
+        layout.addWidget(self.edit, 1)
+        layout.addWidget(self.toggle_btn)
+        self.retranslate()
+
+    def _on_toggled(self, checked: bool) -> None:
+        self.edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
+        self.toggle_btn.setText(t("btn.hide") if checked else t("btn.show"))
+
+    def retranslate(self) -> None:
+        self.toggle_btn.setText(t("btn.hide") if self.toggle_btn.isChecked() else t("btn.show"))
+        if os.getenv(self._env_var_hint, "").strip() and not self.edit.text().strip():
+            self.edit.setPlaceholderText(t("placeholder.api_key_env", env=self._env_var_hint))
+        else:
+            self.edit.setPlaceholderText(t("placeholder.api_key_empty"))
 
 
 class SettingsWindow(QWidget):
@@ -344,7 +357,7 @@ class SettingsWindow(QWidget):
         self,
         settings: AppSettings,
         on_toggle_f9=None,
-        translation_running: bool = True,
+        translation_running: bool = False,
         settings_path: Path = DEFAULT_SETTINGS_PATH,
         profiles_dir: Path = PROFILES_DIR,
         parent: QWidget | None = None,
@@ -354,8 +367,11 @@ class SettingsWindow(QWidget):
         self._on_toggle_f9 = on_toggle_f9
         self._translation_running = translation_running
         self._closing_emitted = False
+        self._has_saved_feedback = False
         self._settings_path = settings_path
         self._profiles_dir = profiles_dir
+        self._secret_fields: list[_SecretField] = []
+        self._i18n_Labels: list[tuple[QLabel, str]] = []
 
         self.setWindowFlags(
             Qt.WindowType.Window
@@ -365,9 +381,8 @@ class SettingsWindow(QWidget):
             | Qt.WindowType.WindowMaximizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
-        self.setWindowTitle("Gerçek Zamanlı Oyun Altyazı Çevirmeni — Kontrol & Ayarlar")
         self.setWindowIcon(create_app_icon())
-        self.setMinimumSize(680, 590)
+        self.setMinimumSize(690, 610)
 
         root = QVBoxLayout(self)
 
@@ -388,40 +403,50 @@ class SettingsWindow(QWidget):
         root.addWidget(status_bar)
 
         self._tabs = QTabWidget()
-        self._tabs.addTab(self._build_general_tab(), "Genel, OCR && Overlay")
-        self._tabs.addTab(self._build_providers_tab(), "API Sağlayıcıları (BYOK)")
-        self._tabs.addTab(self._build_profiles_tab(), "Oyun Profili && Sözlük")
+        self._tabs.addTab(self._build_general_tab(), "")
+        self._tabs.addTab(self._build_providers_tab(), "")
+        self._tabs.addTab(self._build_profiles_tab(), "")
         root.addWidget(self._tabs, 1)
 
         # Bottom control bar
         btn_row = QHBoxLayout()
         self._toggle_run_btn = QPushButton()
-        self._toggle_run_btn.setMinimumWidth(165)
+        self._toggle_run_btn.setMinimumWidth(175)
         self._toggle_run_btn.setMinimumHeight(32)
         self._toggle_run_btn.clicked.connect(self.toggle_translation_requested.emit)
         btn_row.addWidget(self._toggle_run_btn)
 
+        self._f9_btn: QPushButton | None = None
         if self._on_toggle_f9 is not None:
-            f9_btn = QPushButton("Konumlandırıcıyı Aç / Kilitle (F9)")
-            f9_btn.setMinimumHeight(32)
-            f9_btn.clicked.connect(self._on_toggle_f9)
-            btn_row.addWidget(f9_btn)
+            self._f9_btn = QPushButton()
+            self._f9_btn.setMinimumHeight(32)
+            self._f9_btn.clicked.connect(self._on_toggle_f9)
+            btn_row.addWidget(self._f9_btn)
 
         btn_row.addStretch(1)
 
-        save_btn = QPushButton("Kaydet ve Uygula")
-        save_btn.setMinimumHeight(32)
-        save_btn.setMinimumWidth(140)
-        save_btn.setStyleSheet(
+        self._save_btn = QPushButton()
+        self._save_btn.setMinimumHeight(32)
+        self._save_btn.setMinimumWidth(145)
+        self._save_btn.setStyleSheet(
             "QPushButton { background-color: #126ed2; color: white; font-weight: bold; padding: 4px 14px; border-radius: 4px; }"
             "QPushButton:hover { background-color: #0e5bb0; }"
         )
-        save_btn.clicked.connect(self._on_save_clicked)
-        btn_row.addWidget(save_btn)
+        self._save_btn.clicked.connect(self._on_save_clicked)
+        btn_row.addWidget(self._save_btn)
         root.addLayout(btn_row)
 
         self._populate_from_settings(settings)
-        self.set_translation_running(translation_running)
+        self.retranslate_ui()
+        get_i18n().subscribe(self._on_language_changed)
+
+    def _lbl(self, key: str) -> QLabel:
+        label = QLabel(t(key))
+        self._i18n_Labels.append((label, key))
+        return label
+
+    def _on_language_changed(self, _lang: str) -> None:
+        self.retranslate_ui()
 
     @property
     def is_translation_running(self) -> bool:
@@ -431,21 +456,108 @@ class SettingsWindow(QWidget):
         """Update button & status banner to match live pipeline running/paused state."""
         self._translation_running = running
         if running:
-            self._status_label.setText("● Durum: Çeviri Aktif (Arka planda ekran taranıyor)")
+            self._status_label.setText(t("status.running"))
             self._status_label.setStyleSheet("color: #167c36;")
-            self._toggle_run_btn.setText("⏸ Çeviriyi Durdur")
+            self._toggle_run_btn.setText(t("btn.stop_translation"))
             self._toggle_run_btn.setStyleSheet(
                 "QPushButton { background-color: #c93b2b; color: white; font-weight: bold; padding: 4px 12px; border-radius: 4px; }"
                 "QPushButton:hover { background-color: #a82f21; }"
             )
         else:
-            self._status_label.setText("○ Durum: Çeviri Durduruldu (Yakalama, OCR ve Overlay kapalı)")
+            self._status_label.setText(t("status.paused"))
             self._status_label.setStyleSheet("color: #9e5400;")
-            self._toggle_run_btn.setText("▶ Çeviriyi Başlat")
+            self._toggle_run_btn.setText(t("btn.start_translation"))
             self._toggle_run_btn.setStyleSheet(
                 "QPushButton { background-color: #1b8a3d; color: white; font-weight: bold; padding: 4px 12px; border-radius: 4px; }"
                 "QPushButton:hover { background-color: #146c2f; }"
             )
+
+    def retranslate_ui(self) -> None:
+        """Refresh every visible label, tab, combo option, and button in the active language."""
+        self.setWindowTitle(t("app.window_title"))
+        self._tabs.setTabText(0, t("tab.general"))
+        self._tabs.setTabText(1, t("tab.providers"))
+        self._tabs.setTabText(2, t("tab.profiles"))
+
+        for label, key in self._i18n_Labels:
+            label.setText(t(key))
+
+        self._ocr_group.setTitle(t("group.lang_ocr"))
+        self._routing_group.setTitle(t("group.routing_overlay"))
+        self._tip_label.setText(t("tip.main"))
+
+        # Update combo item texts without losing current selection
+        self._update_combo_texts(
+            self._ui_lang_combo,
+            [
+                ("auto", t("ui_lang.auto")),
+                ("en", t("ui_lang.en")),
+                ("tr", t("ui_lang.tr")),
+            ],
+        )
+        rapid_status = t("ocr.status_installed") if is_rapidocr_available() else t("ocr.status_missing")
+        self._update_combo_texts(
+            self._ocr_engine_combo,
+            [
+                ("winrt", t("ocr.winrt")),
+                ("rapidocr", t("ocr.rapidocr", status=rapid_status)),
+            ],
+        )
+        self._update_combo_texts(
+            self._color_combo,
+            [
+                (ColorMode.GRAY.value, t("color.gray")),
+                (ColorMode.WHITE.value, t("color.white")),
+                (ColorMode.YELLOW.value, t("color.yellow")),
+            ],
+        )
+        self._update_combo_texts(
+            self._strategy_combo,
+            [
+                (RoutingStrategy.PROGRESSIVE.value, t("strategy.progressive")),
+                (RoutingStrategy.BOUNDED_WINDOW.value, t("strategy.bounded_window")),
+                (RoutingStrategy.SMART_SINGLE.value, t("strategy.smart_single")),
+            ],
+        )
+        self._update_combo_texts(
+            self._style_combo,
+            [
+                (OverlayStyle.BAND.value, t("style.band")),
+                (OverlayStyle.OUTLINE.value, t("style.outline")),
+            ],
+        )
+
+        self._nim_box.setTitle(t("group.nim"))
+        self._gem_box.setTitle(t("group.gemini"))
+        self._oai_box.setTitle(t("group.openai"))
+        self._claude_box.setTitle(t("group.claude"))
+        self._deepl_box.setTitle(t("group.deepl"))
+        self._ollama_box.setTitle(t("group.ollama"))
+        self._nim_fast_model_edit.setPlaceholderText(t("placeholder.nim_fast"))
+        self._ollama_enabled_chk.setText(t("chk.ollama_enable"))
+        for sf in self._secret_fields:
+            sf.retranslate()
+
+        self._new_profile_btn.setText(t("btn.new_profile"))
+        self._del_profile_btn.setText(t("btn.delete_profile"))
+        self._glossary_desc_label.setText(t("desc.glossary"))
+
+        if self._f9_btn is not None:
+            self._f9_btn.setText(t("btn.toggle_f9"))
+        self._save_btn.setText(t("btn.save_apply"))
+        if self._has_saved_feedback:
+            self._save_feedback_label.setText(t("feedback.saved"))
+
+        self.set_translation_running(self._translation_running)
+
+    @staticmethod
+    def _update_combo_texts(combo: QComboBox, pairs: list[tuple[str, str]]) -> None:
+        combo.blockSignals(True)
+        for code, text in pairs:
+            idx = combo.findData(code)
+            if idx >= 0:
+                combo.setItemText(idx, text)
+        combo.blockSignals(False)
 
     def present(self) -> None:
         """Show or restore the window from minimized/hidden state and bring to front."""
@@ -460,10 +572,12 @@ class SettingsWindow(QWidget):
 
     def force_close(self) -> None:
         """Close window cleanly during pipeline teardown without re-emitting shutdown."""
+        get_i18n().unsubscribe(self._on_language_changed)
         self._closing_emitted = True
         self.close()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        get_i18n().unsubscribe(self._on_language_changed)
         if not self._closing_emitted:
             self._closing_emitted = True
             self.window_closed.emit()
@@ -475,8 +589,15 @@ class SettingsWindow(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
 
-        ocr_group = QGroupBox("Dil ve OCR Ayarları")
-        ocr_form = QFormLayout(ocr_group)
+        self._ocr_group = QGroupBox()
+        ocr_form = QFormLayout(self._ocr_group)
+
+        self._ui_lang_combo = QComboBox()
+        self._ui_lang_combo.addItem(t("ui_lang.auto"), "auto")
+        self._ui_lang_combo.addItem(t("ui_lang.en"), "en")
+        self._ui_lang_combo.addItem(t("ui_lang.tr"), "tr")
+        self._ui_lang_combo.currentIndexChanged.connect(self._on_ui_lang_combo_changed)
+        ocr_form.addRow(self._lbl("label.ui_lang"), self._ui_lang_combo)
 
         self._source_lang_combo = QComboBox()
         self._source_lang_combo.setEditable(True)
@@ -487,7 +608,7 @@ class SettingsWindow(QWidget):
             pass
         lang_candidates = list(dict.fromkeys([*installed_langs, "en-US", "en-GB", "ja", "de-DE", "fr-FR", "es-ES"]))
         self._source_lang_combo.addItems(lang_candidates)
-        ocr_form.addRow("Kaynak Dil (Oyun Dili):", self._source_lang_combo)
+        ocr_form.addRow(self._lbl("label.source_lang"), self._source_lang_combo)
 
         self._target_lang_combo = QComboBox()
         for label, code in (
@@ -498,63 +619,55 @@ class SettingsWindow(QWidget):
             ("Español (es)", "es"),
         ):
             self._target_lang_combo.addItem(label, code)
-        ocr_form.addRow("Hedef Dil (Çeviri):", self._target_lang_combo)
+        ocr_form.addRow(self._lbl("label.target_lang"), self._target_lang_combo)
 
         self._ocr_engine_combo = QComboBox()
-        self._ocr_engine_combo.addItem("WinRT Native OCR (Önerilen — Sıfır Kurulum, 15-30 ms)", "winrt")
-        rapid_status = "Kurulu" if is_rapidocr_available() else "Kurulu Değil: pip install rapidocr-onnxruntime"
-        self._ocr_engine_combo.addItem(f"RapidOCR ONNX (Stilize RPG Fontları — {rapid_status})", "rapidocr")
-        ocr_form.addRow("OCR Motoru:", self._ocr_engine_combo)
+        self._ocr_engine_combo.addItem("", "winrt")
+        self._ocr_engine_combo.addItem("", "rapidocr")
+        ocr_form.addRow(self._lbl("label.ocr_engine"), self._ocr_engine_combo)
 
         self._color_combo = QComboBox()
-        self._color_combo.addItem("Gri Tonlama (Varsayılan — Tüm Renkler)", ColorMode.GRAY.value)
-        self._color_combo.addItem("Beyaz Altyazı Maskesi (Arka Plan Gürültüsünü Siler)", ColorMode.WHITE.value)
-        self._color_combo.addItem("Sarı Altyazı Maskesi", ColorMode.YELLOW.value)
-        ocr_form.addRow("Görüntü Ön İşleme:", self._color_combo)
+        self._color_combo.addItem("", ColorMode.GRAY.value)
+        self._color_combo.addItem("", ColorMode.WHITE.value)
+        self._color_combo.addItem("", ColorMode.YELLOW.value)
+        ocr_form.addRow(self._lbl("label.color_mode"), self._color_combo)
 
         self._fps_spin = QSpinBox()
         self._fps_spin.setRange(5, 30)
         self._fps_spin.setSuffix(" FPS")
-        ocr_form.addRow("Tarama Hızı:", self._fps_spin)
-        layout.addWidget(ocr_group)
+        ocr_form.addRow(self._lbl("label.fps"), self._fps_spin)
+        layout.addWidget(self._ocr_group)
 
-        routing_group = QGroupBox("Multi-API Orkestrasyon ve Overlay Görünümü")
-        routing_form = QFormLayout(routing_group)
+        self._routing_group = QGroupBox()
+        routing_form = QFormLayout(self._routing_group)
 
         self._strategy_combo = QComboBox()
-        self._strategy_combo.addItem(
-            "Kademeli İyileştirme (Varsayılan — Hızlı ilk yanıt + Güçlü LLM düzeltmesi)",
-            RoutingStrategy.PROGRESSIVE.value,
-        )
-        self._strategy_combo.addItem(
-            "Zaman Pencereli Yarış (Bounded Window — 175 ms sabır penceresi + Yerel Hakem)",
-            RoutingStrategy.BOUNDED_WINDOW.value,
-        )
-        self._strategy_combo.addItem(
-            "Akıllı Tekli Yönlendirme (Maliyet Odaklı — Karmaşıklığa göre tek API)",
-            RoutingStrategy.SMART_SINGLE.value,
-        )
-        routing_form.addRow("Çeviri Stratejisi:", self._strategy_combo)
+        self._strategy_combo.addItem("", RoutingStrategy.PROGRESSIVE.value)
+        self._strategy_combo.addItem("", RoutingStrategy.BOUNDED_WINDOW.value)
+        self._strategy_combo.addItem("", RoutingStrategy.SMART_SINGLE.value)
+        routing_form.addRow(self._lbl("label.strategy"), self._strategy_combo)
 
         self._style_combo = QComboBox()
-        self._style_combo.addItem("Yarı Saydam Koyu Bant (Band)", OverlayStyle.BAND.value)
-        self._style_combo.addItem("Kalın Siyah Dış Çizgili Metin (Outline)", OverlayStyle.OUTLINE.value)
-        routing_form.addRow("Overlay Görsel Stili:", self._style_combo)
+        self._style_combo.addItem("", OverlayStyle.BAND.value)
+        self._style_combo.addItem("", OverlayStyle.OUTLINE.value)
+        routing_form.addRow(self._lbl("label.overlay_style"), self._style_combo)
 
         self._font_spin = QSpinBox()
         self._font_spin.setRange(12, 48)
         self._font_spin.setSuffix(" pt")
-        routing_form.addRow("Overlay Yazı Boyutu:", self._font_spin)
-        layout.addWidget(routing_group)
+        routing_form.addRow(self._lbl("label.font_size"), self._font_spin)
+        layout.addWidget(self._routing_group)
 
-        tip = QLabel(
-            "İpucu: Oyunun görüntü ayarlarından <b>Borderless Windowed (Çerçevesiz Pencere)</b> modunu seçin. "
-            "Bu pencereyi küçülterek arka planda çalıştırabilir, <b>X</b> ile uygulamayı tamamen kapatabilirsiniz."
-        )
-        tip.setWordWrap(True)
-        layout.addWidget(tip)
+        self._tip_label = QLabel()
+        self._tip_label.setWordWrap(True)
+        layout.addWidget(self._tip_label)
         layout.addStretch(1)
         return page
+
+    def _new_secret(self, env_var: str) -> tuple[_SecretField, QLineEdit]:
+        sf = _SecretField("", env_var)
+        self._secret_fields.append(sf)
+        return sf, sf.edit
 
     def _build_providers_tab(self) -> QWidget:
         scroll = QScrollArea()
@@ -563,65 +676,64 @@ class SettingsWindow(QWidget):
         vbox = QVBoxLayout(content)
 
         # 1. NVIDIA NIM
-        nim_box = QGroupBox("NVIDIA NIM (OpenAI-Uyumlu — Hızlı + Güçlü Çift Katman)")
-        nim_form = QFormLayout(nim_box)
-        nim_key_w, self._nim_key_edit = _make_secret_input("", "NVIDIA_NIM_API_KEY")
+        self._nim_box = QGroupBox()
+        nim_form = QFormLayout(self._nim_box)
+        nim_key_w, self._nim_key_edit = self._new_secret("NVIDIA_NIM_API_KEY")
         self._nim_url_edit = QLineEdit()
         self._nim_fast_model_edit = QLineEdit()
-        self._nim_fast_model_edit.setPlaceholderText("İsteğe bağlı hızlı model (örn. nvidia/nemotron-3.5-lightning-30b-a3b)")
         self._nim_model_edit = QLineEdit()
-        nim_form.addRow("API Key:", nim_key_w)
-        nim_form.addRow("Base URL:", self._nim_url_edit)
-        nim_form.addRow("Hızlı Model (Tier-1):", self._nim_fast_model_edit)
-        nim_form.addRow("Güçlü Model (Tier-2):", self._nim_model_edit)
-        vbox.addWidget(nim_box)
+        nim_form.addRow(self._lbl("label.api_key"), nim_key_w)
+        nim_form.addRow(self._lbl("label.base_url"), self._nim_url_edit)
+        nim_form.addRow(self._lbl("label.fast_model"), self._nim_fast_model_edit)
+        nim_form.addRow(self._lbl("label.strong_model"), self._nim_model_edit)
+        vbox.addWidget(self._nim_box)
 
         # 2. Gemini
-        gem_box = QGroupBox("Google Gemini")
-        gem_form = QFormLayout(gem_box)
-        gem_key_w, self._gemini_key_edit = _make_secret_input("", "GEMINI_API_KEY")
+        self._gem_box = QGroupBox()
+        gem_form = QFormLayout(self._gem_box)
+        gem_key_w, self._gemini_key_edit = self._new_secret("GEMINI_API_KEY")
         self._gemini_model_edit = QLineEdit()
-        gem_form.addRow("API Key:", gem_key_w)
-        gem_form.addRow("Model:", self._gemini_model_edit)
-        vbox.addWidget(gem_box)
+        gem_form.addRow(self._lbl("label.api_key"), gem_key_w)
+        gem_form.addRow(self._lbl("label.model"), self._gemini_model_edit)
+        vbox.addWidget(self._gem_box)
 
         # 3. OpenAI / Custom OpenAI-Compatible (Groq, OpenRouter, etc.)
-        oai_box = QGroupBox("OpenAI / Özel OpenAI-Uyumlu (OpenAI, Groq, OpenRouter)")
-        oai_form = QFormLayout(oai_box)
-        oai_key_w, self._openai_key_edit = _make_secret_input("", "OPENAI_API_KEY")
+        self._oai_box = QGroupBox()
+        oai_form = QFormLayout(self._oai_box)
+        oai_key_w, self._openai_key_edit = self._new_secret("OPENAI_API_KEY")
         self._openai_url_edit = QLineEdit()
         self._openai_model_edit = QLineEdit()
-        oai_form.addRow("API Key:", oai_key_w)
-        oai_form.addRow("Base URL:", self._openai_url_edit)
-        oai_form.addRow("Model:", self._openai_model_edit)
-        vbox.addWidget(oai_box)
+        oai_form.addRow(self._lbl("label.api_key"), oai_key_w)
+        oai_form.addRow(self._lbl("label.base_url"), self._openai_url_edit)
+        oai_form.addRow(self._lbl("label.model"), self._openai_model_edit)
+        vbox.addWidget(self._oai_box)
 
         # 4. Anthropic Claude
-        claude_box = QGroupBox("Anthropic Claude")
-        claude_form = QFormLayout(claude_box)
-        claude_key_w, self._claude_key_edit = _make_secret_input("", "CLAUDE_API_KEY")
+        self._claude_box = QGroupBox()
+        claude_form = QFormLayout(self._claude_box)
+        claude_key_w, self._claude_key_edit = self._new_secret("CLAUDE_API_KEY")
         self._claude_model_edit = QLineEdit()
-        claude_form.addRow("API Key:", claude_key_w)
-        claude_form.addRow("Model:", self._claude_model_edit)
-        vbox.addWidget(claude_box)
+        claude_form.addRow(self._lbl("label.api_key"), claude_key_w)
+        claude_form.addRow(self._lbl("label.model"), self._claude_model_edit)
+        vbox.addWidget(self._claude_box)
 
         # 5. DeepL
-        deepl_box = QGroupBox("DeepL (Hızlı Makine Çevirisi)")
-        deepl_form = QFormLayout(deepl_box)
-        deepl_key_w, self._deepl_key_edit = _make_secret_input("", "DEEPL_API_KEY")
-        deepl_form.addRow("API Key:", deepl_key_w)
-        vbox.addWidget(deepl_box)
+        self._deepl_box = QGroupBox()
+        deepl_form = QFormLayout(self._deepl_box)
+        deepl_key_w, self._deepl_key_edit = self._new_secret("DEEPL_API_KEY")
+        deepl_form.addRow(self._lbl("label.api_key"), deepl_key_w)
+        vbox.addWidget(self._deepl_box)
 
         # 6. Ollama
-        ollama_box = QGroupBox("Ollama (Yerel ve Ücretsiz Çevrimdışı LLM)")
-        ollama_form = QFormLayout(ollama_box)
-        self._ollama_enabled_chk = QCheckBox("Yerel Ollama sağlayıcısını etkinleştir")
+        self._ollama_box = QGroupBox()
+        ollama_form = QFormLayout(self._ollama_box)
+        self._ollama_enabled_chk = QCheckBox()
         self._ollama_url_edit = QLineEdit()
         self._ollama_model_edit = QLineEdit()
         ollama_form.addRow("", self._ollama_enabled_chk)
-        ollama_form.addRow("Base URL:", self._ollama_url_edit)
-        ollama_form.addRow("Model:", self._ollama_model_edit)
-        vbox.addWidget(ollama_box)
+        ollama_form.addRow(self._lbl("label.base_url"), self._ollama_url_edit)
+        ollama_form.addRow(self._lbl("label.model"), self._ollama_model_edit)
+        vbox.addWidget(self._ollama_box)
 
         vbox.addStretch(1)
         scroll.setWidget(content)
@@ -632,25 +744,22 @@ class SettingsWindow(QWidget):
         layout = QVBoxLayout(page)
 
         top_row = QHBoxLayout()
-        top_row.addWidget(QLabel("Aktif Oyun Profili:"))
+        top_row.addWidget(self._lbl("label.active_profile"))
         self._profile_combo = QComboBox()
         self._profile_combo.currentTextChanged.connect(self._on_profile_selection_changed)
         top_row.addWidget(self._profile_combo, 1)
 
-        new_btn = QPushButton("Yeni Profil...")
-        new_btn.clicked.connect(self._on_new_profile_clicked)
-        del_btn = QPushButton("Profili Sil")
-        del_btn.clicked.connect(self._on_delete_profile_clicked)
-        top_row.addWidget(new_btn)
-        top_row.addWidget(del_btn)
+        self._new_profile_btn = QPushButton()
+        self._new_profile_btn.clicked.connect(self._on_new_profile_clicked)
+        self._del_profile_btn = QPushButton()
+        self._del_profile_btn.clicked.connect(self._on_delete_profile_clicked)
+        top_row.addWidget(self._new_profile_btn)
+        top_row.addWidget(self._del_profile_btn)
         layout.addLayout(top_row)
 
-        desc = QLabel(
-            "Seçili oyuna özel terim sözlüğü (Glossary JSON). Buradaki özel isimler ve oyun terimleri "
-            "LLM sistem istemine zorunlu kural olarak eklenir ve Yerel Hakem tarafından (+30 puan) denetlenir:"
-        )
-        desc.setWordWrap(True)
-        layout.addWidget(desc)
+        self._glossary_desc_label = QLabel()
+        self._glossary_desc_label.setWordWrap(True)
+        layout.addWidget(self._glossary_desc_label)
 
         self._glossary_editor = QPlainTextEdit()
         self._glossary_editor.setFont(QFont("Consolas", 10))
@@ -662,7 +771,15 @@ class SettingsWindow(QWidget):
 
     # ------------------------------------------------------------------ Data binding
 
+    def _on_ui_lang_combo_changed(self) -> None:
+        selected = str(self._ui_lang_combo.currentData() or "auto")
+        set_language(selected)
+
     def _populate_from_settings(self, s: AppSettings) -> None:
+        self._ui_lang_combo.blockSignals(True)
+        self._set_combo_by_data(self._ui_lang_combo, s.ui_language)
+        self._ui_lang_combo.blockSignals(False)
+
         self._source_lang_combo.setCurrentText(s.source_lang)
         self._set_combo_by_data(self._target_lang_combo, s.target_lang)
         self._set_combo_by_data(self._ocr_engine_combo, s.ocr_engine)
@@ -700,6 +817,9 @@ class SettingsWindow(QWidget):
         self._ollama_url_edit.setText(str(ollama.get("base_url", "http://127.0.0.1:11434")).strip())
         self._ollama_model_edit.setText(str(ollama.get("model", "llama3.1:8b")).strip())
 
+        for sf in self._secret_fields:
+            sf.retranslate()
+
         self._refresh_profile_list(select_profile=s.active_profile)
 
     @staticmethod
@@ -733,15 +853,15 @@ class SettingsWindow(QWidget):
     def _on_new_profile_clicked(self) -> None:
         raw_name, ok = QInputDialog.getText(
             self,
-            "Yeni Oyun Profili",
-            "Profil adı (örn. elden_ring, skyrim, witcher3):",
+            t("dialog.new_profile_title"),
+            t("dialog.new_profile_prompt"),
         )
         if not ok or not raw_name.strip():
             return
         try:
             safe_name = validate_profile_name(raw_name)
         except ValueError as exc:
-            QMessageBox.warning(self, "Geçersiz Profil Adı", str(exc))
+            QMessageBox.warning(self, t("dialog.invalid_profile_title"), str(exc))
             return
         save_profile_glossary_dict(safe_name, {}, self._profiles_dir)
         self._refresh_profile_list(select_profile=safe_name)
@@ -749,12 +869,12 @@ class SettingsWindow(QWidget):
     def _on_delete_profile_clicked(self) -> None:
         current = self._profile_combo.currentText().strip()
         if current == DEFAULT_PROFILE:
-            QMessageBox.information(self, "Bilgi", "Varsayılan 'default' profili silinemez.")
+            QMessageBox.information(self, t("dialog.info_title"), t("dialog.default_cannot_delete"))
             return
         reply = QMessageBox.question(
             self,
-            "Profili Sil",
-            f"'{current}' oyun profilini ve terim sözlüğünü silmek istediğinize emin misiniz?",
+            t("dialog.delete_profile_title"),
+            t("dialog.delete_profile_confirm", profile=current),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -763,7 +883,7 @@ class SettingsWindow(QWidget):
         try:
             delete_game_profile(current, self._profiles_dir)
         except (ValueError, OSError) as exc:
-            QMessageBox.warning(self, "Hata", str(exc))
+            QMessageBox.warning(self, t("dialog.error_title"), str(exc))
             return
         self._refresh_profile_list(select_profile=DEFAULT_PROFILE)
 
@@ -774,25 +894,26 @@ class SettingsWindow(QWidget):
         try:
             parsed = json.loads(raw_text)
         except json.JSONDecodeError as exc:
-            raise ValueError(f"Sözlük (Glossary) geçerli bir JSON değil:\n{exc}") from exc
+            raise ValueError(t("err.glossary_invalid_json", error=exc)) from exc
         if not isinstance(parsed, dict):
-            raise ValueError('Sözlük JSON kökü bir nesne olmalıdır (örn. {"Terim": "Çeviri"}).')
+            raise ValueError(t("err.glossary_not_object"))
         cleaned: dict[str, str] = {}
         for k, v in parsed.items():
             if not isinstance(k, str) or not isinstance(v, str):
-                raise ValueError("Sözlük içindeki tüm anahtar ve değerler metin (string) olmalıdır.")
+                raise ValueError(t("err.glossary_not_strings"))
             if k.strip() and v.strip():
                 cleaned[k.strip()] = v.strip()
         return cleaned
 
     def _on_save_clicked(self) -> None:
+        self._has_saved_feedback = False
         self._save_feedback_label.setText("")
         try:
             glossary = self._parse_glossary_editor()
             profile = validate_profile_name(self._profile_combo.currentText() or DEFAULT_PROFILE)
         except ValueError as exc:
             self._tabs.setCurrentIndex(2)
-            QMessageBox.warning(self, "Sözlük / Profil Hatası", str(exc))
+            QMessageBox.warning(self, t("dialog.glossary_error_title"), str(exc))
             return
 
         nim_url = self._nim_url_edit.text().strip() or NVIDIA_NIM_BASE_URL
@@ -807,8 +928,8 @@ class SettingsWindow(QWidget):
                 self._tabs.setCurrentIndex(1)
                 QMessageBox.warning(
                     self,
-                    "Geçersiz Sunucu Adresi",
-                    f"{label} yalnızca 'https://' (veya yerel sunucu için 'http://127.0.0.1' / 'http://localhost') olmalıdır.",
+                    t("dialog.invalid_url_title"),
+                    t("dialog.invalid_url_msg", label=label),
                 )
                 return
 
@@ -816,12 +937,14 @@ class SettingsWindow(QWidget):
         if selected_ocr == "rapidocr" and not is_rapidocr_available():
             QMessageBox.warning(
                 self,
-                "RapidOCR Kurulu Değil",
-                "RapidOCR paketi ortamda bulunamadı (`pip install rapidocr-onnxruntime`).\n"
-                "WinRT Native OCR motoru kullanılmaya devam edilecek.",
+                t("dialog.rapidocr_missing_title"),
+                t("dialog.rapidocr_missing_msg"),
             )
             selected_ocr = "winrt"
             self._set_combo_by_data(self._ocr_engine_combo, "winrt")
+
+        ui_lang = str(self._ui_lang_combo.currentData() or "auto").strip().lower()
+        set_language(ui_lang)
 
         raw_providers = {
             "nvidia_nim": {
@@ -854,6 +977,7 @@ class SettingsWindow(QWidget):
         }
 
         new_settings = AppSettings(
+            ui_language=ui_lang,
             source_lang=self._source_lang_combo.currentText().strip() or "en-US",
             target_lang=str(self._target_lang_combo.currentData() or "tr").strip(),
             ocr_engine=selected_ocr,
@@ -870,13 +994,17 @@ class SettingsWindow(QWidget):
             save_profile_glossary_dict(profile, glossary, self._profiles_dir)
             save_app_settings(new_settings, self._settings_path)
         except OSError as exc:
-            QMessageBox.critical(self, "Kaydetme Hatası", f"Ayarlar diske yazılamadı:\n{exc}")
+            QMessageBox.critical(
+                self,
+                t("dialog.save_error_title"),
+                t("dialog.save_error_msg", error=exc),
+            )
             return
 
-        # Reflect stripped inputs back into UI boxes
         self._populate_from_settings(new_settings)
         self._settings = new_settings
-        self._save_feedback_label.setText("✓ Ayarlar kaydedildi ve uygulandı")
+        self._has_saved_feedback = True
+        self._save_feedback_label.setText(t("feedback.saved"))
         self.settings_saved.emit(new_settings)
 
 
@@ -888,8 +1016,9 @@ class SystemTrayController(QObject):
     toggle_setup_requested = Signal()
     quit_requested = Signal()
 
-    def __init__(self, translation_running: bool = True, parent: QObject | None = None) -> None:
+    def __init__(self, translation_running: bool = False, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        self._running = translation_running
         self._icon = create_app_icon()
         self._tray = QSystemTrayIcon(self._icon, self)
 
@@ -899,30 +1028,41 @@ class SystemTrayController(QObject):
         self._menu.addAction(self._act_toggle_run)
 
         self._menu.addSeparator()
-        self._act_settings = QAction("Kontrol && Ayarlar...", self._menu)
+        self._act_settings = QAction("", self._menu)
         self._act_settings.triggered.connect(self.open_settings_requested.emit)
         self._menu.addAction(self._act_settings)
 
-        self._act_f9 = QAction("Konumlandırıcıyı Aç / Kilitle (F9)", self._menu)
+        self._act_f9 = QAction("", self._menu)
         self._act_f9.triggered.connect(self.toggle_setup_requested.emit)
         self._menu.addAction(self._act_f9)
 
         self._menu.addSeparator()
-        self._act_quit = QAction("Çıkış", self._menu)
+        self._act_quit = QAction("", self._menu)
         self._act_quit.triggered.connect(self.quit_requested.emit)
         self._menu.addAction(self._act_quit)
 
         self._tray.setContextMenu(self._menu)
         self._tray.activated.connect(self._on_activated)
-        self.set_translation_running(translation_running)
+        self.retranslate_ui()
+        get_i18n().subscribe(self._on_language_changed)
+
+    def _on_language_changed(self, _lang: str) -> None:
+        self.retranslate_ui()
 
     def set_translation_running(self, running: bool) -> None:
+        self._running = running
         if running:
-            self._act_toggle_run.setText("⏸ Çeviriyi Durdur")
-            self._tray.setToolTip("Oyun Altyazı Çevirmeni — Aktif (F9: Konumlandır)")
+            self._act_toggle_run.setText(t("btn.stop_translation"))
+            self._tray.setToolTip(t("tray.tooltip_running"))
         else:
-            self._act_toggle_run.setText("▶ Çeviriyi Başlat")
-            self._tray.setToolTip("Oyun Altyazı Çevirmeni — Durduruldu")
+            self._act_toggle_run.setText(t("btn.start_translation"))
+            self._tray.setToolTip(t("tray.tooltip_paused"))
+
+    def retranslate_ui(self) -> None:
+        self._act_settings.setText(t("tray.settings"))
+        self._act_f9.setText(t("tray.toggle_f9"))
+        self._act_quit.setText(t("tray.quit"))
+        self.set_translation_running(self._running)
 
     def show(self) -> None:
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -933,6 +1073,7 @@ class SystemTrayController(QObject):
             self._tray.showMessage(title, message, self._icon, timeout_ms)
 
     def close(self) -> None:
+        get_i18n().unsubscribe(self._on_language_changed)
         self._tray.hide()
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:

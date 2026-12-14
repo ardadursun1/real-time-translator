@@ -26,6 +26,7 @@ a = Analysis(
     binaries=winrt_binaries,
     datas=[
         ("config/default_actions.json", "config"),
+        ("config/locales", "config/locales"),
     ],
     hiddenimports=hidden_imports,
     hookspath=[],
