@@ -22,6 +22,28 @@ class DialogueTurn:
     target: str
 
 
+LANGUAGE_NAMES_TR: dict[str, str] = {
+    "en": "İngilizce",
+    "en-us": "İngilizce",
+    "en-gb": "İngilizce",
+    "ja": "Japonca",
+    "ja-jp": "Japonca",
+    "de": "Almanca",
+    "de-de": "Almanca",
+    "fr": "Fransızca",
+    "fr-fr": "Fransızca",
+    "es": "İspanyolca",
+    "es-es": "İspanyolca",
+    "ru": "Rusça",
+    "ru-ru": "Rusça",
+    "ko": "Korece",
+    "ko-kr": "Korece",
+    "zh": "Çince",
+    "tr": "Türkçe",
+    "tr-tr": "Türkçe",
+}
+
+
 class ContextManager:
     """Maintains a sliding window of recent subtitle turns and a game-specific term glossary."""
 
@@ -31,11 +53,15 @@ class ContextManager:
         window_size: int = DEFAULT_WINDOW_SIZE,
         profiles_dir: Path = PROFILES_DIR,
         initial_glossary: dict[str, str] | None = None,
+        source_lang: str = "en-US",
+        target_lang: str = "tr",
     ) -> None:
         if not MIN_WINDOW_SIZE <= window_size <= MAX_WINDOW_SIZE:
             window_size = max(MIN_WINDOW_SIZE, min(MAX_WINDOW_SIZE, window_size))
         self.game_profile = game_profile
         self.window_size = window_size
+        self.source_lang = source_lang
+        self.target_lang = target_lang
         self._profiles_dir = profiles_dir
         self._history: deque[DialogueTurn] = deque(maxlen=window_size)
         self._glossary: dict[str, str] = {}
@@ -102,11 +128,19 @@ class ContextManager:
     def has_glossary_term(self, source_text: str) -> bool:
         return bool(self.matching_glossary_terms(source_text))
 
+    def reload_glossary(self, game_profile: str | None = None) -> None:
+        if game_profile is not None:
+            self.game_profile = game_profile
+        self._glossary.clear()
+        self._load_profile_glossary()
+
     def format_system_prompt(self, source_text: str) -> str:
         """Build a concise, deterministic system instruction including active glossary & recent lines."""
+        src_label = LANGUAGE_NAMES_TR.get(self.source_lang.lower(), self.source_lang)
+        tgt_label = LANGUAGE_NAMES_TR.get(self.target_lang.lower(), self.target_lang)
         parts = [
             "Sen profesyonel bir video oyunu altyazı çevirmenisin.",
-            "Verilen İngilizce oyun altyazısını doğal, akıcı ve bağlama uygun şekilde Türkçeye çevir.",
+            f"Verilen {src_label} oyun altyazısını doğal, akıcı ve bağlama uygun şekilde {tgt_label} diline çevir.",
             "Yalnızca çeviri metnini döndür; açıklama, tırnak işareti veya 'İşte çeviri:' gibi ifadeler ekleme.",
         ]
         matched_glossary = self.matching_glossary_terms(source_text)

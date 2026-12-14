@@ -471,6 +471,14 @@ class RegionSelectorController:
     def settings(self) -> LayoutSettings:
         return self._settings
 
+    def set_overlay_style(self, style: OverlayStyle) -> None:
+        self._settings = LayoutSettings(
+            monitor=self._settings.monitor,
+            ocr_region=self._settings.ocr_region,
+            overlay_region=self._settings.overlay_region,
+            overlay_style=style,
+        )
+
     def toggle_mode(self) -> bool:
         """Toggle between Setup Mode and Game Mode. Returns True if now in Setup Mode."""
         if self._setup_active:

@@ -7,6 +7,7 @@ import os
 import queue
 import re
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -19,7 +20,19 @@ from rapidfuzz import fuzz, process
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ACTIONS_PATH = Path("config/default_actions.json")
+def _resolve_default_actions_path() -> Path:
+    local = Path("config/default_actions.json")
+    if local.is_file():
+        return local
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "config" / "default_actions.json"
+        if bundled.is_file():
+            return bundled
+    return local
+
+
+DEFAULT_ACTIONS_PATH = _resolve_default_actions_path()
 DEFAULT_CACHE_DB_PATH = Path("data/cache.db")
 DEFAULT_PROFILE = "default"
 MAX_CACHE_ENTRIES = 2500
@@ -32,7 +45,21 @@ _NUM_RESTORE_REGEX = re.compile(re.escape(NUM_TOKEN))
 _SAFE_PROFILE_RE = re.compile(r"[^a-zA-Z0-9_]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
-_KEY_GROUP = r"\[?(?P<key>[A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,2})\]?"
+_SINGLE_KEY = (
+    r"(?:"
+    r"F(?:[1-9]|1[0-2])"
+    r"|Space(?:bar)?"
+    r"|(?:Left\s+|Right\s+|L|R)?(?:Shift|Ctrl|Control|Alt)"
+    r"|Tab|Enter|Return|Esc(?:ape)?|Backspace|Delete|Del|Insert|Ins|Home|End"
+    r"|Page\s*(?:Up|Down)|PgUp|PgDn|Caps(?:\s*Lock)?"
+    r"|(?:Up|Down|Left|Right)(?:\s+Arrow)?"
+    r"|LMB|RMB|MMB|(?:Left|Right|Middle)\s+Mouse(?:\s+Button)?|Mouse\s*[1-5]"
+    r"|Num\s*[0-9]"
+    r"|LB|RB|LT|RT|LS|RS|L[1-3]|R[1-3]|DPad\s*(?:Up|Down|Left|Right)"
+    r"|[A-Za-z0-9]"
+    r")"
+)
+_KEY_GROUP = rf"\[?(?P<key>{_SINGLE_KEY}(?:\s*\+\s*{_SINGLE_KEY})?)\]?"
 _ACTION_GROUP = r"(?P<action>[A-Za-z][A-Za-z0-9\s'\-]{0,45}?)"
 
 _PROMPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -67,7 +94,7 @@ _PROMPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "bracket_prefix",
         re.compile(
-            rf"^\[(?P<key>[A-Za-z0-9\s+]+)\]\s*[:\-]?\s*(?:to\s+)?{_ACTION_GROUP}[.!]?$",
+            rf"^\[(?P<key>{_SINGLE_KEY}(?:\s*\+\s*{_SINGLE_KEY})?)\]\s*[:\-]?\s*(?:to\s+)?{_ACTION_GROUP}[.!]?$",
             re.IGNORECASE,
         ),
     ),

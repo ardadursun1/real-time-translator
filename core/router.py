@@ -263,7 +263,8 @@ class TranslationRouter:
                 t.cancel()
             return None
 
-        first_task = next(iter(first_done))
+        first_task = fast_task if fast_task in first_done else next(iter(first_done))
+        pending = set(pending) | (first_done - {first_task})
         first_cand: TranslationCandidate | None = None
         try:
             first_cand = first_task.result()
@@ -442,19 +443,49 @@ class TranslationRouter:
             await provider.aclose()
 
 
-def build_providers_from_env(
+def _is_safe_endpoint_url(url: str, *, allow_http_local: bool = True) -> bool:
+    """Allow HTTPS endpoints, plus local HTTP for self-hosted servers (Ollama/vLLM)."""
+    lowered = url.strip().lower()
+    if lowered.startswith("https://"):
+        return True
+    if allow_http_local and (
+        lowered.startswith("http://127.0.0.1")
+        or lowered.startswith("http://localhost")
+        or lowered.startswith("http://[::1]")
+    ):
+        return True
+    return False
+
+
+def build_providers_from_settings(
+    provider_cfg: dict[str, dict] | None = None,
+    *,
+    target_lang: str = "TR",
     client: httpx.AsyncClient | None = None,
 ) -> list[BaseProvider]:
-    """Discover configured providers from environment variables / .env file."""
+    """Instantiate configured providers from user_settings.json dictionary with .env fallback."""
+    cfg = provider_cfg or {}
     providers: list[BaseProvider] = []
 
-    deepl_key = os.getenv("DEEPL_API_KEY", "").strip()
-    if deepl_key:
-        providers.append(DeepLProvider(api_key=deepl_key, client=client))
+    def _sub(section: str) -> dict:
+        val = cfg.get(section)
+        return val if isinstance(val, dict) else {}
 
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    def _pick(section: str, key: str, env_name: str, default: str = "") -> str:
+        sec_val = str(_sub(section).get(key, "") or "").strip()
+        if sec_val:
+            return sec_val
+        env_val = os.getenv(env_name, "").strip()
+        return env_val if env_val else default
+
+    deepl_key = _pick("deepl", "api_key", "DEEPL_API_KEY")
+    if deepl_key:
+        deepl_lang = (target_lang or "TR").split("-")[0].upper()
+        providers.append(DeepLProvider(api_key=deepl_key, target_lang=deepl_lang, client=client))
+
+    groq_key = _pick("groq", "api_key", "GROQ_API_KEY")
     if groq_key:
-        groq_model = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant").strip()
+        groq_model = _pick("groq", "model", "GROQ_MODEL", "llama-3.1-8b-instant")
         providers.append(
             OpenAICompatibleProvider(
                 api_key=groq_key,
@@ -466,11 +497,16 @@ def build_providers_from_env(
             )
         )
 
-    nim_key = os.getenv("NVIDIA_NIM_API_KEY", "").strip()
+    nim_key = _pick("nvidia_nim", "api_key", "NVIDIA_NIM_API_KEY")
     if nim_key:
-        nim_base = os.getenv("NVIDIA_NIM_BASE_URL", NVIDIA_NIM_BASE_URL).strip()
-        nim_fast_model = os.getenv("NVIDIA_NIM_FAST_MODEL", "").strip()
-        nim_model = os.getenv("NVIDIA_NIM_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b").strip()
+        nim_base = _pick("nvidia_nim", "base_url", "NVIDIA_NIM_BASE_URL", NVIDIA_NIM_BASE_URL)
+        if not _is_safe_endpoint_url(nim_base):
+            logger.warning("Rejected unsafe NVIDIA NIM base_url; reverting to default HTTPS endpoint.")
+            nim_base = NVIDIA_NIM_BASE_URL
+        nim_fast_model = _pick("nvidia_nim", "fast_model", "NVIDIA_NIM_FAST_MODEL")
+        nim_model = _pick(
+            "nvidia_nim", "model", "NVIDIA_NIM_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        )
 
         def _nim_extra(model_name: str) -> dict[str, object] | None:
             if "nemotron" in model_name.lower():
@@ -501,15 +537,18 @@ def build_providers_from_env(
             )
         )
 
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    gemini_key = _pick("gemini", "api_key", "GEMINI_API_KEY")
     if gemini_key:
-        gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
+        gemini_model = _pick("gemini", "model", "GEMINI_MODEL", "gemini-2.0-flash")
         providers.append(GeminiProvider(api_key=gemini_key, model=gemini_model, client=client))
 
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    openai_key = _pick("openai", "api_key", "OPENAI_API_KEY")
     if openai_key:
-        openai_base = os.getenv("OPENAI_BASE_URL", OPENAI_DEFAULT_BASE_URL).strip()
-        openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+        openai_base = _pick("openai", "base_url", "OPENAI_BASE_URL", OPENAI_DEFAULT_BASE_URL)
+        if not _is_safe_endpoint_url(openai_base):
+            logger.warning("Rejected unsafe OpenAI-compatible base_url; reverting to default HTTPS endpoint.")
+            openai_base = OPENAI_DEFAULT_BASE_URL
+        openai_model = _pick("openai", "model", "OPENAI_MODEL", "gpt-4o-mini")
         providers.append(
             OpenAICompatibleProvider(
                 api_key=openai_key,
@@ -521,9 +560,9 @@ def build_providers_from_env(
             )
         )
 
-    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    openrouter_key = _pick("openrouter", "api_key", "OPENROUTER_API_KEY")
     if openrouter_key:
-        or_model = os.getenv("OPENROUTER_MODEL", "google/gemini-2.0-flash-001").strip()
+        or_model = _pick("openrouter", "model", "OPENROUTER_MODEL", "google/gemini-2.0-flash-001")
         providers.append(
             OpenAICompatibleProvider(
                 api_key=openrouter_key,
@@ -535,14 +574,32 @@ def build_providers_from_env(
             )
         )
 
-    claude_key = os.getenv("CLAUDE_API_KEY", "").strip() or os.getenv("ANTHROPIC_API_KEY", "").strip()
+    claude_key = (
+        _pick("claude", "api_key", "CLAUDE_API_KEY")
+        or os.getenv("ANTHROPIC_API_KEY", "").strip()
+    )
     if claude_key:
-        claude_model = os.getenv("CLAUDE_MODEL", "claude-3-5-haiku-latest").strip()
+        claude_model = _pick("claude", "model", "CLAUDE_MODEL", "claude-3-5-haiku-latest")
         providers.append(ClaudeProvider(api_key=claude_key, model=claude_model, client=client))
 
-    if os.getenv("OLLAMA_ENABLED", "").strip().lower() in ("1", "true", "yes"):
-        ollama_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
-        ollama_model = os.getenv("OLLAMA_MODEL", "llama3.1:8b").strip()
+    ollama_cfg = _sub("ollama")
+    if "enabled" in ollama_cfg:
+        ollama_enabled = bool(ollama_cfg.get("enabled"))
+    else:
+        ollama_enabled = os.getenv("OLLAMA_ENABLED", "").strip().lower() in ("1", "true", "yes")
+    if ollama_enabled:
+        ollama_url = _pick("ollama", "base_url", "OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+        if not _is_safe_endpoint_url(ollama_url, allow_http_local=True):
+            logger.warning("Rejected non-local HTTP Ollama URL; reverting to http://127.0.0.1:11434.")
+            ollama_url = "http://127.0.0.1:11434"
+        ollama_model = _pick("ollama", "model", "OLLAMA_MODEL", "llama3.1:8b")
         providers.append(OllamaProvider(model=ollama_model, base_url=ollama_url, client=client))
 
     return providers
+
+
+def build_providers_from_env(
+    client: httpx.AsyncClient | None = None,
+) -> list[BaseProvider]:
+    """Discover configured providers from environment variables / .env file."""
+    return build_providers_from_settings(None, client=client)

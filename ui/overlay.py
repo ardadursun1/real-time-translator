@@ -195,6 +195,12 @@ class SubtitleOverlay(QWidget):
             self._style = style
             self.update()
 
+    def set_font_size(self, font_size: int) -> None:
+        clamped = max(10, min(64, int(font_size)))
+        if self._font.pointSize() != clamped:
+            self._font.setPointSize(clamped)
+            self.update()
+
     def set_region(self, region: Region, monitor_index: int | None = None) -> None:
         self._region = region
         if monitor_index is not None:

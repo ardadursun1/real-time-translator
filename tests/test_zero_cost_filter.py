@@ -34,6 +34,25 @@ class ZeroCostFilterTests(unittest.TestCase):
         self.assertEqual(hold_hit.translation, "Zıplamak için [Boşluk] tuşuna basılı tut!")
         self.assertLess(hold_hit.elapsed_ms, 2.0)
 
+        combo_hit = self.flt.lookup("Press Left Shift to sprint")
+        self.assertIsNotNone(combo_hit)
+        assert combo_hit is not None
+        self.assertEqual(combo_hit.layer, FilterLayer.REGEX_TEMPLATE)
+        self.assertEqual(combo_hit.translation, "Depar atmak için [Sol Shift] tuşuna bas")
+
+    def test_layer1_regex_rejects_normal_sentences_that_are_not_keys(self) -> None:
+        # "the old lever" is NOT a keyboard/mouse key; must not match L1 REGEX_TEMPLATE
+        lever_hit = self.flt.lookup("Press the old lever to open the gate.")
+        self.assertIsNotNone(lever_hit)
+        assert lever_hit is not None
+        self.assertEqual(lever_hit.layer, FilterLayer.EXACT_MASKED)
+        self.assertEqual(lever_hit.translation, "Kapıyı açmak için eski kolu çek.")
+
+        # Uncached normal sentences starting with Press/Hold/Use must return None (go to API)
+        self.assertIsNone(self.flt.lookup("Press the rusty lever to open the gate."))
+        self.assertIsNone(self.flt.lookup("Hold the torch to see in the dark"))
+        self.assertIsNone(self.flt.lookup("Use magic to open"))
+
     def test_layer2_number_masking_you_gained_420_xp_under_2ms(self) -> None:
         masked, nums = mask_numbers("You gained 420 XP")
         self.assertEqual(masked, "You gained <NUM> XP")
