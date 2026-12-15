@@ -1,19 +1,24 @@
-# Real-Time Multi-API Game Subtitle Translator
+# Real-Time Multi-API Subtitle Translator
 
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows&logoColor=white)
 ![UI](https://img.shields.io/badge/UI-PySide6%20%2B%20qasync-41CD52?logo=qt&logoColor=white)
-![Anti-Cheat Safe](https://img.shields.io/badge/Anti--Cheat-External%20Only-success)
+![External Capture](https://img.shields.io/badge/Capture-External%20Only%20(Anti--Cheat%20Friendly)-success)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
-An external, anti-cheat friendly real-time subtitle reader and multi-API AI translation overlay for Windows PC games lacking Turkish (or custom target language) localization.
+A general-purpose, external real-time screen subtitle reader and multi-API AI translation overlay for Windows 10/11. Translate on-screen captions across **movies, videos, live streams, online lectures, desktop apps, and PC games** lacking Turkish (or custom target language) localization.
 
-It operates **entirely outside the game process**—no DLL injection, no memory reading, and no game file modification—combining a low-latency local computer-vision pipeline with a 3-layer zero-cost cache and parallel LLM orchestration.
+It operates **entirely outside the target application**—no DLL injection, no memory reading, and no file modification—combining a low-latency local computer-vision pipeline with a 3-layer zero-cost cache and parallel LLM orchestration.
+
+### Supported Use Cases
+- **Movies, Videos & Live Streams:** Translate burned-in (hardsub) videos, foreign-language livestreams, lectures, and media players in real time.
+- **PC Games & Visual Novels (Anti-Cheat Friendly):** External screen capture + click-through overlay keeps game files and memory untouched while handling typewriter dialogue effects and UI action prompts.
+- **Desktop Applications:** Read and translate captions or notifications from any windowed or borderless desktop app.
 
 ---
 
 > [!IMPORTANT]
-> **Display Mode Requirement:** Because Windows Exclusive Fullscreen bypasses the Desktop Window Manager (DWM), set your target game to **Borderless Windowed** (or **Windowed**) mode so the transparent overlay can render on top without stealing focus.
+> **Display Mode Requirement:** Windows Exclusive Fullscreen bypasses the Desktop Window Manager (DWM). For fullscreen games or video players, use **Borderless Windowed** (or **Windowed**) mode so the transparent click-through overlay can render on top without stealing focus.
 
 ---
 
@@ -29,7 +34,7 @@ NVIDIA provides free cloud inference endpoints that work directly with the app's
 3. Click **Generate API Key** and copy the key starting with `nvapi-...`.
 4. Open **RealTimeTranslator**, go to **API Providers (BYOK)** → **NVIDIA NIM**, paste your key into **API Key** (pre-configured with fast Tier-1 + contextual Tier-2 models), and click **Save & Apply**.
 
-> **Tip on Rate Limits:** Free NVIDIA NIM accounts typically allow up to ~40 requests/minute (limits may vary by account). Combined with the 3-layer local cache, this is usually plenty for single-player story games. If you hit rate limits (`429`) during rapid dialogue, switch **Translation Strategy** to **Smart Single** (1 request per line instead of 2) or pair NVIDIA NIM with a second provider.
+> **Tip on Rate Limits:** Free NVIDIA NIM accounts typically allow up to ~40 requests/minute (limits may vary by account). Combined with the 3-layer local cache, this is plenty for most movies, streams, and story-driven games. If you hit rate limits (`429`) during rapid dialogue, switch **Translation Strategy** to **Smart Single** (1 request per line instead of 2) or pair NVIDIA NIM with a second provider.
 
 ### Option 2: Other Supported Providers
 Configure any of the following in the **API Providers (BYOK)** tab—you can also mix providers across Tier-1 and Tier-2:
@@ -47,8 +52,8 @@ No Python installation required:
 
 1. Download **`RealTimeTranslator.exe`** from the [**Releases**](https://github.com/ardadursun1/real-time-translator/releases) page and launch it.
 2. Open the **API Providers (BYOK)** tab, paste your API key (see above), and click **Save & Apply**.
-3. Set your game to **Borderless Windowed** mode.
-4. Click **Open / Lock Region Selector (F9)** (or press **`F9`**) to place the **Blue OCR Box** tightly over the game's subtitles and the **Green Overlay Box** where you want translations displayed (even directly on top). Press **`F9`** again to lock.
+3. If using a fullscreen game or media player, switch it to **Borderless Windowed** mode.
+4. Click **Open / Lock Positioner (F9)** (or press **`F9`**) to place the **Blue OCR Box** tightly over the source subtitles and the **Green Overlay Box** where you want translations displayed (even directly on top). Press **`F9`** again to lock.
 5. Click **Start Translation** (minimize `_` to keep running in the background; click `X` to exit completely).
 
 > [!NOTE]
@@ -62,7 +67,7 @@ No Python installation required:
 flowchart LR
     A["Screen Capture<br/>DXGI (dxcam) / GDI Fallback<br/>10-15 FPS + Pixel Diff"] --> B["Preprocess<br/>Color/Gray Mask<br/>2x Upscale + 12px Pad"]
     B --> C["Hybrid OCR<br/>WinRT Native (15-30ms)<br/>or RapidOCR (ONNX)"]
-    C --> D["Typewriter Debouncer<br/>Idle / Typing / Stable<br/>Early Sentence + Grace"]
+    C --> D["Subtitle Debouncer<br/>Idle / Typing / Stable<br/>Early Sentence + Grace"]
     D --> E{"3-Layer Zero-Cost<br/>Filter (<2 ms)"}
     E -- "Hit (0 API Cost)" --> H["Click-Through Overlay<br/>TopMost + NoActivate<br/>WDA_EXCLUDEFROMCAPTURE"]
     E -- "Miss" --> F["Multi-API Router<br/>Pre-Router + Stale Guard<br/>+ Circuit Breaker"]
@@ -77,8 +82,8 @@ flowchart LR
 | Stage | Typical Latency | Notes |
 |---|---|---|
 | Frame Diff Check | `< 0.5 ms` | Skips unchanged frames with minimal CPU/GPU usage |
-| Preprocess (Mask + 2x Cubic + Pad) | `0.7 – 2.5 ms` | Isolates white/yellow glyphs from noisy backgrounds |
-| Windows Native OCR (`WinRT`) | `10 – 30 ms` | Zero-install OS engine; optional `RapidOCR` for stylized RPG fonts |
+| Preprocess (Mask + 2x Cubic + Pad) | `0.7 – 2.5 ms` | Isolates white/yellow glyphs from noisy video or game backgrounds |
+| Windows Native OCR (`WinRT`) | `10 – 30 ms` | Zero-install OS engine; optional `RapidOCR` for stylized/decorative fonts |
 | 3-Layer Zero-Cost Pre-Filter | `0.03 – 1.5 ms` | Short-circuit RAM lookup + async SQLite WAL persistence |
 | Deterministic Local Judge | `< 0.5 ms` | Scores glossary adherence, source leakage, length ratio & chatter |
 
@@ -87,22 +92,22 @@ flowchart LR
 ## Key Engineering Highlights
 
 - **External & Self-Capture Proof (`WDA_EXCLUDEFROMCAPTURE`):**
-  Uses `TopMost | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` so mouse clicks pass straight through to the game without stealing focus. Applies Win32 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so you can place the translated subtitle box **directly on top of** the original subtitle region without the capture engine reading its own overlay.
+  Uses `TopMost | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` so mouse clicks pass straight through to the underlying video player, browser, or game without stealing focus. Applies Win32 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so you can place the translated subtitle box **directly on top of** the original subtitle region without the capture engine reading its own overlay.
 - **Per-Monitor DPI Awareness V2 & Hybrid GPU Resilience:**
   Initializes `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` prior to Qt creation so 125% / 150% Windows scaling keeps ROI coordinates aligned. Safely probes DXGI Desktop Duplication and falls back to 64-bit GDI `BitBlt` on hybrid-GPU (Optimus) laptops.
-- **Typewriter-Effect State Machine (`core/debounce.py`):**
-  Suppresses mid-typing partial OCR emissions while characters stream onto the screen (`150–250 ms` stability window, OCR glyph-flicker folding, early sentence commit on `.` / `?` / `!`, and a `350 ms` blank-screen grace period to prevent scene-cut flicker).
+- **Streaming & Typewriter-Effect State Machine (`core/debounce.py`):**
+  Handles both instant movie/video subtitles and character-by-character streaming captions (`150–250 ms` stability window, OCR glyph-flicker folding, early sentence commit on `.` / `?` / `!`, and a `350 ms` blank-screen grace period to prevent scene-cut flicker).
 - **3-Layer Zero-Cost Pre-Filter (`core/zero_cost_filter.py`):**
-  1. **L1 Regex Prompt Engine:** Instantly translates action prompts (`"Press E to interact"`, `"Hold Left Shift to sprint"`) via `config/default_actions.json` while rejecting regular dialogue sentences.
+  1. **L1 Regex Prompt Engine:** Instantly translates interactive prompts (`"Press E to interact"`, `"Hold Left Shift to sprint"`) via `config/default_actions.json` while ignoring regular dialogue sentences.
   2. **L2 Automatic `<NUM>` Masking:** Masks dynamic numbers (`"You gained 420 XP"` → `"You gained <NUM> XP"`) for $O(1)$ RAM dictionary hits.
   3. **L3 Fuzzy Cache (`RapidFuzz >= 90%`):** Absorbs single-character OCR typos (`"You galned 420 XP"`).
-  Short UI strings (`<= 8` words) returned by APIs are automatically masked and persisted per game profile in `data/cache.db` (SQLite WAL, 2,500-entry LRU).
+  Short recurring strings (`<= 8` words) returned by APIs are automatically masked and persisted per profile in `data/cache.db` (SQLite WAL, 2,500-entry LRU).
 - **Multi-API Orchestration, Stale Guard & Circuit Breaker (`core/router.py`, `core/judge.py`):**
   - **Progressive Refinement (Default):** Fires a fast tier-1 model and a contextual tier-2 LLM in parallel. Renders the fast reply immediately, then upgrades the overlay if the contextual LLM scores higher in the **Local Judge** and differs meaningfully (`< 85%` similarity).
   - **Bounded Window & Smart Single:** Alternative 175 ms patience-window race or cost-optimized single-provider routing.
-  - **Stale Guard (`generation_id`):** Monotonically increasing ID cancels and discards in-flight responses as soon as dialogue advances.
+  - **Stale Guard (`generation_id`):** Monotonically increasing ID cancels and discards in-flight responses as soon as a new subtitle appears.
   - **Circuit Breaker:** Temporarily sidelines a provider for 60 seconds after consecutive HTTP errors (`429`/`5xx`) or when its 5-request rolling latency exceeds `1500 ms`.
-  - **Sliding Context & Per-Game Glossary (`core/context_manager.py`):** Injects the last 5–8 dialogue turns and mandatory game glossary terms (`config/profiles/<game>.json`) into LLM prompts.
+  - **Sliding Context & Custom Profile Glossary (`core/context_manager.py`):** Injects the last 5–8 dialogue turns and mandatory profile glossary terms (`config/profiles/<profile>.json`)—ideal for character names, lore, or technical terminology—into LLM prompts.
 - **Bilingual UI (EN / TR) & Safe Startup (`core/i18n.py`):**
   Automatically matches your Windows system language (English default, Turkish supported) and allows live switching in Settings. Launches with translation **paused by default** so you can align boxes with `F9` before starting, with a dedicated **Start / Stop Translation** toggle, automatic whitespace trimming on pasted API keys, standard taskbar minimize (`_`), and clean exit (`X`).
 
@@ -113,18 +118,18 @@ flowchart LR
 ### Prerequisites
 - **Windows 10 (1903+) or Windows 11** (64-bit)
 - **Python 3.11+**
-- Windows OCR language pack installed for the game's source language (e.g., `en-US` is pre-installed on most systems; verify with `python main.py --list-langs`).
+- Windows OCR language pack installed for the on-screen source language (e.g., `en-US` is pre-installed on most systems; verify with `python main.py --list-langs`).
 
 ### Setup
 ```powershell
-git clone [https://github.com/](https://github.com/)ardadursun1/real-time-translator.git
+git clone https://github.com/ardadursun1/real-time-translator.git
 cd real-time-translator
 
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-*(Optional)* For heavily stylized fantasy/RPG fonts, install the ONNX-based RapidOCR fallback:
+*(Optional)* For heavily stylized or decorative fonts, install the ONNX-based RapidOCR fallback:
 ```powershell
 .\.venv\Scripts\python.exe -m pip install rapidocr-onnxruntime
 ```
@@ -140,7 +145,7 @@ Copy-Item .env.example .env
 # Standard launch (opens Control & Settings window with translation paused)
 .\.venv\Scripts\python.exe main.py
 
-# Interactive typewriter subtitle simulator (for desktop testing without launching a game)
+# Interactive typewriter subtitle simulator (for desktop testing)
 .\.venv\Scripts\python.exe -m tests.typewriter_demo
 ```
 
@@ -149,7 +154,7 @@ Copy-Item .env.example .env
 |---|---|
 | `--settings` | Explicitly open the graphical Settings window on startup |
 | `--setup` | Start directly in `F9` region positioning mode |
-| `--profile <name>` | Activate a specific game profile (`config/profiles/<name>.json` + isolated SQLite table) |
+| `--profile <name>` | Activate a specific profile (`config/profiles/<name>.json` + isolated SQLite table) |
 | `--strategy {progressive,bounded_window,smart_single}` | Override multi-API execution strategy |
 | `--ocr {winrt,rapidocr}` | Select Windows Native OCR or RapidOCR (ONNX) |
 | `--color {gray,white,yellow}` | Apply HSV brightness/color masking before 2x upscaling |
@@ -177,9 +182,9 @@ Package the translator into a single executable (`dist/RealTimeTranslator.exe`) 
 ```text
 real-time-translator/
 ├── config/
-│   ├── default_actions.json      # Base game verbs & seed <NUM> templates
+│   ├── default_actions.json      # Action prompt verbs & seed <NUM> templates
 │   ├── locales/                  # UI localization files (en.json, tr.json)
-│   └── profiles/                 # Per-game glossary JSON files
+│   └── profiles/                 # Per-profile glossary JSON files
 ├── core/
 │   ├── i18n.py                   # Lightweight JSON localization & system locale detector
 │   ├── capture.py                # DXGI (dxcam) + GDI fallback & pixel-diff detector
@@ -188,7 +193,7 @@ real-time-translator/
 │   │   ├── base.py               # BaseOCR interface & multiline noise sanitizer
 │   │   ├── winrt_ocr.py          # Windows.Media.Ocr async engine
 │   │   └── rapid_ocr.py          # Optional lazy-loaded RapidOCR (ONNX) engine
-│   ├── debounce.py               # Typewriter state machine, early commit & grace period
+│   ├── debounce.py               # Streaming/typewriter state machine & grace period
 │   ├── zero_cost_filter.py       # 3-layer RAM filter + async SQLite WAL LRU cache
 │   ├── context_manager.py        # Sliding dialogue window (5-8 turns) & glossary loader
 │   ├── judge.py                  # Deterministic <2ms Local Judge scoring engine
@@ -198,7 +203,7 @@ real-time-translator/
 │   ├── overlay.py                # Click-through TopMost overlay (WDA_EXCLUDEFROMCAPTURE)
 │   ├── region_selector.py        # F9 dual-box positioning UI & global hotkey handler
 │   └── settings_window.py        # Control & Settings GUI, profile editor & System Tray icon
-├── tests/                        # Unit & latency test suites + typewriter demo window
+├── tests/                        # Unit & latency test suites + desktop subtitle simulator
 ├── build.py                      # One-click PyInstaller build & secret-exclusion check
 ├── real_time_translator.spec     # PyInstaller single-file Windows spec
 └── main.py                       # Per-Monitor DPI V2 init, qasync loop & hot-reload runtime

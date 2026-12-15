@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller specification for RealTimeTranslator single-file Windows executable.
+"""PyInstaller specification for RealTimeTranslator (Real-Time Multi-API Subtitle Translator).
 
-Includes ONLY static default assets (config/default_actions.json).
+Includes ONLY static default assets (config/default_actions.json and config/locales).
 User secrets (.env, config/user_settings.json) and runtime databases (data/cache.db)
 are intentionally excluded and created at runtime next to the .exe.
 """

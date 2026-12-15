@@ -1,4 +1,4 @@
-"""One-click Windows .exe build helper using PyInstaller."""
+"""One-click Windows .exe build helper for Real-Time Subtitle Translator (PyInstaller)."""
 from __future__ import annotations
 
 import argparse

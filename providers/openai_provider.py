@@ -43,7 +43,7 @@ class OpenAICompatibleProvider(BaseProvider):
             sys_msg = "en-tr"
         else:
             sys_msg = system_prompt or (
-                "Sen bir video oyunu altyazı çevirmenisin. Metni doğal Türkçeye çevir; sadece çeviriyi yaz."
+                "Sen profesyonel bir altyazı çevirmenisin. Metni doğal Türkçeye çevir; sadece çeviriyi yaz."
             )
         payload: dict[str, object] = {
             "model": self.model,

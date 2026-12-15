@@ -97,6 +97,22 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolve_ui_language("en", system_locale_name="tr_TR"), "en")
         self.assertEqual(resolve_ui_language("tr", system_locale_name="en_US"), "tr")
 
+        # Verify general-purpose naming & Qt mnemonic '&&' escapes on mnemonic-bearing widgets
+        self.assertEqual(
+            en_data["app.window_title"],
+            "Real-Time Subtitle Translator — Control & Settings",
+        )
+        self.assertEqual(en_data["tab.profiles"], "Profile && Glossary")
+        self.assertEqual(tr_data["tab.profiles"], "Profil ve Sözlük")
+        self.assertEqual(en_data["group.lang_ocr"], "Language && OCR Settings")
+        self.assertEqual(
+            en_data["group.routing_overlay"],
+            "Multi-API Orchestration && Overlay Appearance",
+        )
+        self.assertEqual(en_data["btn.save_apply"], "Save && Apply")
+        self.assertEqual(en_data["label.source_lang"], "Source Language (Screen):")
+        self.assertEqual(tr_data["label.source_lang"], "Kaynak Dil (Ekran):")
+
     def test_live_language_switching_updates_window_tray_and_selector_without_restart(self) -> None:
         set_language("en")
         layout = LayoutSettings(

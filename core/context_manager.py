@@ -139,8 +139,8 @@ class ContextManager:
         src_label = LANGUAGE_NAMES_TR.get(self.source_lang.lower(), self.source_lang)
         tgt_label = LANGUAGE_NAMES_TR.get(self.target_lang.lower(), self.target_lang)
         parts = [
-            "Sen profesyonel bir video oyunu altyazı çevirmenisin.",
-            f"Verilen {src_label} oyun altyazısını doğal, akıcı ve bağlama uygun şekilde {tgt_label} diline çevir.",
+            "Sen profesyonel bir gerçek zamanlı altyazı çevirmenisin.",
+            f"Verilen {src_label} altyazıyı doğal, akıcı ve bağlama uygun şekilde {tgt_label} diline çevir.",
             "Yalnızca çeviri metnini döndür; açıklama, tırnak işareti veya 'İşte çeviri:' gibi ifadeler ekleme.",
         ]
         matched_glossary = self.matching_glossary_terms(source_text)

@@ -31,7 +31,7 @@ class GeminiProvider(BaseProvider):
         glossary: dict[str, str] | None = None,
     ) -> str:
         sys_msg = system_prompt or (
-            "Sen bir video oyunu altyazı çevirmenisin. Metni doğal Türkçeye çevir; sadece çeviriyi yaz."
+            "Sen profesyonel bir altyazı çevirmenisin. Metni doğal Türkçeye çevir; sadece çeviriyi yaz."
         )
         url = f"{GEMINI_API_BASE}/{self.model}:generateContent"
         payload = {

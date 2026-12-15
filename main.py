@@ -101,7 +101,7 @@ def _console_print(text: str) -> None:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Real-time multi-API game subtitle translator."
+        description="Real-time multi-API subtitle translator for on-screen media, streams, and games."
     )
     parser.add_argument(
         "--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"),
@@ -121,7 +121,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--style", choices=[s.value for s in OverlayStyle], default=None,
         help="Overlay visual style ('band' or 'outline').",
     )
-    parser.add_argument("--profile", default=None, help="Game profile name for isolated cache & glossary.")
+    parser.add_argument("--profile", default=None, help="Profile name for isolated cache & glossary.")
     parser.add_argument(
         "--strategy", choices=[s.value for s in RoutingStrategy], default=None,
         help="Multi-API execution strategy ('progressive', 'bounded_window', 'smart_single').",

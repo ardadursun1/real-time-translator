@@ -764,7 +764,7 @@ class SettingsWindow(QWidget):
         self._glossary_editor = QPlainTextEdit()
         self._glossary_editor.setFont(QFont("Consolas", 10))
         self._glossary_editor.setPlaceholderText(
-            '{\n  "Tarnished": "Lekeli",\n  "Site of Grace": "Lütuf Noktası",\n  "Stormveil": "Stormveil"\n}'
+            '{\n  "Arrakis": "Arrakis",\n  "Winterfell": "Kıştepesi",\n  "Tarnished": "Lekeli"\n}'
         )
         layout.addWidget(self._glossary_editor, 1)
         return page
