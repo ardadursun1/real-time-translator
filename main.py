@@ -64,7 +64,7 @@ from core.i18n import set_language, t  # noqa: E402
 from core.ocr import (  # noqa: E402
     BaseOCR, OcrUnavailableError, WinRtOcr, available_languages, create_ocr_engine,
 )
-from core.preprocess import ColorMode, PreprocessConfig, preprocess  # noqa: E402
+from core.preprocess import ColorMode, PreprocessConfig, TemporalStabilizer, preprocess  # noqa: E402
 from core.router import (  # noqa: E402
     RouterOutput, RoutingStrategy, TranslationRouter, build_providers_from_settings,
 )
@@ -116,7 +116,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--lang", default=None, help="Source OCR language tag, e.g. en-US.")
     parser.add_argument("--ocr", choices=["winrt", "rapidocr"], default=None, help="OCR engine override.")
     parser.add_argument("--color", choices=[m.value for m in ColorMode], default=None,
-                        help="Subtitle colour mask ('gray', 'white', 'yellow').")
+                        help="Subtitle colour mask ('gray', 'bright', 'white', 'yellow').")
+    parser.add_argument(
+        "--stabilize", action="store_true", default=None,
+        help="Enable multi-frame temporal stabilization before OCR.",
+    )
     parser.add_argument(
         "--style", choices=[s.value for s in OverlayStyle], default=None,
         help="Overlay visual style ('band' or 'outline').",
@@ -273,6 +277,9 @@ def _apply_cli_overrides(app_cfg: AppSettings, args: argparse.Namespace) -> bool
     if args.color is not None and args.color != app_cfg.color_mode:
         app_cfg.color_mode = args.color
         changed = True
+    if args.stabilize is not None and bool(args.stabilize) != app_cfg.temporal_stabilization:
+        app_cfg.temporal_stabilization = bool(args.stabilize)
+        changed = True
     if args.style is not None and args.style != app_cfg.overlay_style:
         app_cfg.overlay_style = args.style
         changed = True
@@ -340,7 +347,11 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
     pending_settings: list[AppSettings] = []
     pending_detector_reset = False
 
-    prep_config = PreprocessConfig(color_mode=ColorMode(app_cfg.color_mode))
+    prep_config = PreprocessConfig(
+        color_mode=ColorMode(app_cfg.color_mode),
+        temporal_stabilize=app_cfg.temporal_stabilization,
+    )
+    stabilizer = TemporalStabilizer()
     debouncer = SubtitleDebouncer(DebounceConfig(
         stable_ms=args.stable_ms, grace_ms=args.grace_ms, early_commit=not args.no_early_commit,
     ))
@@ -480,17 +491,30 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             if pending_ocr_region:
                 new_reg = pending_ocr_region.pop()
                 pending_ocr_region.clear()
-                await loop.run_in_executor(executor, capture.set_region, new_reg)
+
+                def _update_region_and_stabilizer(reg=new_reg) -> None:
+                    capture.set_region(reg)
+                    stabilizer.reset()
+
+                await loop.run_in_executor(executor, _update_region_and_stabilizer)
 
             if pending_detector_reset:
                 pending_detector_reset = False
-                await loop.run_in_executor(executor, capture.reset_detector)
+
+                def _reset_capture_and_stabilizer() -> None:
+                    capture.reset_detector()
+                    stabilizer.reset()
+
+                await loop.run_in_executor(executor, _reset_capture_and_stabilizer)
 
             if pending_settings:
                 new_cfg = pending_settings.pop()
                 pending_settings.clear()
                 interval = 1.0 / new_cfg.fps
-                prep_config = PreprocessConfig(color_mode=ColorMode(new_cfg.color_mode))
+                prep_config = PreprocessConfig(
+                    color_mode=ColorMode(new_cfg.color_mode),
+                    temporal_stabilize=new_cfg.temporal_stabilization,
+                )
 
                 new_style = OverlayStyle(new_cfg.overlay_style)
                 if overlay is not None:
@@ -556,7 +580,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
 
             def _grab_step(cfg=prep_config):
                 frame = capture.grab_if_changed()
-                return None if frame is None else preprocess(frame, cfg)
+                return None if frame is None else preprocess(frame, cfg, stabilizer=stabilizer)
 
             image = await loop.run_in_executor(executor, _grab_step)
             if image is None:

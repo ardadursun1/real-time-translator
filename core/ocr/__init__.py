@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from core.ocr.base import BaseOCR
+from core.ocr.base import BaseOCR, filter_ocr_garbage, sanitize_text
 from core.ocr.rapid_ocr import RapidOcrEngine, is_rapidocr_available
 from core.ocr.winrt_ocr import OcrUnavailableError, WinRtOcr, available_languages
 
@@ -24,5 +24,7 @@ __all__ = [
     "WinRtOcr",
     "available_languages",
     "create_ocr_engine",
+    "filter_ocr_garbage",
     "is_rapidocr_available",
+    "sanitize_text",
 ]

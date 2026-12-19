@@ -111,6 +111,7 @@ class AppSettings:
     target_lang: str = "tr"
     ocr_engine: str = "winrt"
     color_mode: str = ColorMode.GRAY.value
+    temporal_stabilization: bool = False
     overlay_style: str = OverlayStyle.BAND.value
     font_size: int = 20
     fps: int = 12
@@ -235,6 +236,8 @@ def load_app_settings(path: Path = DEFAULT_SETTINGS_PATH) -> AppSettings:
         settings.ocr_engine = raw["ocr_engine"].strip()
     if isinstance(raw.get("color_mode"), str) and raw["color_mode"].strip() in {m.value for m in ColorMode}:
         settings.color_mode = raw["color_mode"].strip()
+    if isinstance(raw.get("temporal_stabilization"), bool):
+        settings.temporal_stabilization = raw["temporal_stabilization"]
     if isinstance(raw.get("overlay_style"), str) and raw["overlay_style"].strip() in {s.value for s in OverlayStyle}:
         settings.overlay_style = raw["overlay_style"].strip()
     if isinstance(raw.get("font_size"), int):
@@ -279,6 +282,7 @@ def save_app_settings(settings: AppSettings, path: Path = DEFAULT_SETTINGS_PATH)
             "target_lang": settings.target_lang.strip() or "tr",
             "ocr_engine": settings.ocr_engine.strip() or "winrt",
             "color_mode": settings.color_mode.strip() or ColorMode.GRAY.value,
+            "temporal_stabilization": bool(settings.temporal_stabilization),
             "overlay_style": settings.overlay_style.strip() or OverlayStyle.BAND.value,
             "font_size": int(settings.font_size),
             "fps": int(settings.fps),
@@ -507,10 +511,12 @@ class SettingsWindow(QWidget):
             self._color_combo,
             [
                 (ColorMode.GRAY.value, t("color.gray")),
+                (ColorMode.BRIGHT.value, t("color.bright")),
                 (ColorMode.WHITE.value, t("color.white")),
                 (ColorMode.YELLOW.value, t("color.yellow")),
             ],
         )
+        self._temporal_stab_chk.setText(t("chk.temporal_stab"))
         self._update_combo_texts(
             self._strategy_combo,
             [
@@ -628,9 +634,13 @@ class SettingsWindow(QWidget):
 
         self._color_combo = QComboBox()
         self._color_combo.addItem("", ColorMode.GRAY.value)
+        self._color_combo.addItem("", ColorMode.BRIGHT.value)
         self._color_combo.addItem("", ColorMode.WHITE.value)
         self._color_combo.addItem("", ColorMode.YELLOW.value)
         ocr_form.addRow(self._lbl("label.color_mode"), self._color_combo)
+
+        self._temporal_stab_chk = QCheckBox()
+        ocr_form.addRow(self._lbl("label.temporal_stab"), self._temporal_stab_chk)
 
         self._fps_spin = QSpinBox()
         self._fps_spin.setRange(5, 30)
@@ -784,6 +794,7 @@ class SettingsWindow(QWidget):
         self._set_combo_by_data(self._target_lang_combo, s.target_lang)
         self._set_combo_by_data(self._ocr_engine_combo, s.ocr_engine)
         self._set_combo_by_data(self._color_combo, s.color_mode)
+        self._temporal_stab_chk.setChecked(bool(s.temporal_stabilization))
         self._set_combo_by_data(self._strategy_combo, s.strategy)
         self._set_combo_by_data(self._style_combo, s.overlay_style)
         self._fps_spin.setValue(s.fps)
@@ -982,6 +993,7 @@ class SettingsWindow(QWidget):
             target_lang=str(self._target_lang_combo.currentData() or "tr").strip(),
             ocr_engine=selected_ocr,
             color_mode=str(self._color_combo.currentData() or ColorMode.GRAY.value).strip(),
+            temporal_stabilization=self._temporal_stab_chk.isChecked(),
             overlay_style=str(self._style_combo.currentData() or OverlayStyle.BAND.value).strip(),
             font_size=int(self._font_spin.value()),
             fps=int(self._fps_spin.value()),
