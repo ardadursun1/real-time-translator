@@ -376,6 +376,7 @@ class Phase5SettingsAndOcrTests(unittest.IsolatedAsyncioTestCase):
             Path("main.py"),
             Path("ui/settings_window.py"),
             Path("ui/region_selector.py"),
+            Path("ui/ocr_preview.py"),
         )
         for path in checked_files:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

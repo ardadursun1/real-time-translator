@@ -25,9 +25,13 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SETTINGS_PATH = Path("config/user_settings.json")
 _WM_HOTKEY = 0x0312
-_VK_F9 = 0x78
+VK_F9 = 0x78
+VK_F10 = 0x79
+_VK_F9 = VK_F9
 _MOD_NOREPEAT = 0x4000
-_HOTKEY_ID_F9 = 0xA9F9
+HOTKEY_ID_F9 = 0xA9F9
+HOTKEY_ID_F10 = 0xA9FA
+_HOTKEY_ID_F9 = HOTKEY_ID_F9
 
 _MIN_WIDTH = 120
 _MIN_HEIGHT = 40
@@ -180,9 +184,10 @@ class GlobalHotkeyFilter(QWidget):
     still works even if another background tool has already claimed the global F9 hotkey.
     """
 
-    def __init__(self, on_trigger) -> None:
+    def __init__(self, on_trigger, hotkey_id: int = HOTKEY_ID_F9) -> None:
         super().__init__(None)
         self._on_trigger = on_trigger
+        self._hotkey_id = int(hotkey_id)
         self._registered = False
         self._hwnd: int | None = None
         self._vk = _VK_F9
@@ -200,16 +205,16 @@ class GlobalHotkeyFilter(QWidget):
             self._user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
             self._user32.GetAsyncKeyState.restype = ctypes.c_short
 
-    def register(self, vk: int = _VK_F9) -> bool:
+    def register(self, vk: int = VK_F9) -> bool:
         if self._user32 is None:
             return False
         self._vk = vk
         self._hwnd = int(self.winId())
-        if self._user32.RegisterHotKey(wintypes.HWND(self._hwnd), _HOTKEY_ID_F9, _MOD_NOREPEAT, vk):
+        if self._user32.RegisterHotKey(wintypes.HWND(self._hwnd), self._hotkey_id, _MOD_NOREPEAT, vk):
             self._registered = True
         else:
             err = ctypes.get_last_error()
-            logger.info("RegisterHotKey(F9) unavailable (error %d); using key-state polling.", err)
+            logger.info("RegisterHotKey(0x%X) unavailable (error %d); using key-state polling.", vk, err)
         self._was_down = bool(self._user32.GetAsyncKeyState(self._vk) & 0x8000)
         self._poll_timer.start()
         return True
@@ -217,7 +222,7 @@ class GlobalHotkeyFilter(QWidget):
     def unregister(self) -> None:
         self._poll_timer.stop()
         if self._user32 is not None and self._registered and self._hwnd is not None:
-            self._user32.UnregisterHotKey(wintypes.HWND(self._hwnd), _HOTKEY_ID_F9)
+            self._user32.UnregisterHotKey(wintypes.HWND(self._hwnd), self._hotkey_id)
             self._registered = False
         self.close()
 
@@ -244,7 +249,7 @@ class GlobalHotkeyFilter(QWidget):
         addr = int(message)
         if addr:
             msg = wintypes.MSG.from_address(addr)
-            if msg.message == _WM_HOTKEY and msg.wParam == _HOTKEY_ID_F9:
+            if msg.message == _WM_HOTKEY and msg.wParam == self._hotkey_id:
                 self._was_down = True
                 self._fire_debounced()
                 return True, 0

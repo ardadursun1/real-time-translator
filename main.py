@@ -68,11 +68,22 @@ from core.preprocess import ColorMode, PreprocessConfig, TemporalStabilizer, pre
 from core.router import (  # noqa: E402
     RouterOutput, RoutingStrategy, TranslationRouter, build_providers_from_settings,
 )
+from core.session_trace import SessionTraceLogger  # noqa: E402
 from core.zero_cost_filter import ZeroCostFilter  # noqa: E402
+from providers.ollama_provider import schedule_ollama_vram_unload_if_changed  # noqa: E402
+from ui.ocr_preview import OcrDebugPreviewWindow  # noqa: E402
 from ui.overlay import OverlayStyle, SubtitleOverlay  # noqa: E402
 from ui.region_selector import (  # noqa: E402
-    DEFAULT_SETTINGS_PATH, GlobalHotkeyFilter, LayoutSettings, RegionSelectorController,
-    load_layout_settings, save_layout_settings,
+    DEFAULT_SETTINGS_PATH,
+    HOTKEY_ID_F9,
+    HOTKEY_ID_F10,
+    VK_F9,
+    VK_F10,
+    GlobalHotkeyFilter,
+    LayoutSettings,
+    RegionSelectorController,
+    load_layout_settings,
+    save_layout_settings,
 )
 from ui.settings_window import (  # noqa: E402
     AppSettings, SettingsWindow, SystemTrayController, create_app_icon,
@@ -191,6 +202,13 @@ class PipelineStats:
         self.reset(now)
 
 
+def _resolve_provider_model(router: TranslationRouter, provider_name: str) -> str:
+    for prov in router.providers:
+        if prov.name == provider_name:
+            return str(getattr(prov, "model", "") or "")
+    return ""
+
+
 def handle_events(
     events: list,
     overlay: SubtitleOverlay | None,
@@ -198,9 +216,18 @@ def handle_events(
     router: TranslationRouter,
     bg_tasks: set[asyncio.Task],
     is_running: Callable[[], bool] = lambda: True,
+    trace_logger: SessionTraceLogger | None = None,
+    trace_context: dict[str, object] | None = None,
 ) -> None:
+    meta = trace_context or {}
+    sub_mode = str(meta.get("subtitle_mode", "game"))
+    col_mode = str(meta.get("color_mode", "gray"))
+    temp_stab = bool(meta.get("temporal_stabilization", False))
+    raw_ocr = str(meta.get("ocr_raw", ""))
+
     for event in events:
         if isinstance(event, SegmentReady):
+            ocr_raw_val = raw_ocr or event.full_text
             hit = zero_cost.lookup(event.text)
             if hit is not None:
                 display_text = hit.translation
@@ -210,10 +237,30 @@ def handle_events(
                 )
                 if overlay is not None and is_running():
                     overlay.set_text(display_text)
+                if trace_logger is not None:
+                    trace_logger.record_event(
+                        event="translation",
+                        subtitle_mode=sub_mode,
+                        color_mode=col_mode,
+                        temporal_stabilization=temp_stab,
+                        ocr_raw=ocr_raw_val,
+                        ocr_clean=event.text,
+                        source="cache",
+                        provider=hit.layer.value,
+                        model="",
+                        latency_ms=hit.elapsed_ms,
+                        translation=display_text,
+                    )
             elif router.providers:
                 gen_id = router.next_generation()
 
-                def _on_router_update(out: RouterOutput) -> None:
+                def _on_router_update(
+                    out: RouterOutput,
+                    captured_raw: str = ocr_raw_val,
+                    captured_sub_mode: str = sub_mode,
+                    captured_col_mode: str = col_mode,
+                    captured_temp_stab: bool = temp_stab,
+                ) -> None:
                     if not is_running() or out.generation_id != router.generation_id:
                         return
                     if out.is_partial:
@@ -232,8 +279,29 @@ def handle_events(
                     if overlay is not None:
                         overlay.set_text(out.translated_text)
                     zero_cost.learn(out.source_text, out.translated_text)
+                    if trace_logger is not None:
+                        trace_logger.record_event(
+                            event="translation",
+                            subtitle_mode=captured_sub_mode,
+                            color_mode=captured_col_mode,
+                            temporal_stabilization=captured_temp_stab,
+                            ocr_raw=captured_raw,
+                            ocr_clean=out.source_text,
+                            source="llm",
+                            provider=out.provider_name,
+                            model=_resolve_provider_model(router, out.provider_name),
+                            latency_ms=out.latency_ms,
+                            translation=out.translated_text,
+                        )
 
-                async def _translate_and_guard(source_line: str, expected_gen: int) -> None:
+                async def _translate_and_guard(
+                    source_line: str,
+                    expected_gen: int,
+                    captured_raw: str = ocr_raw_val,
+                    captured_sub_mode: str = sub_mode,
+                    captured_col_mode: str = col_mode,
+                    captured_temp_stab: bool = temp_stab,
+                ) -> None:
                     res = await router.translate_subtitle(
                         source_line,
                         on_update=_on_router_update,
@@ -247,6 +315,21 @@ def handle_events(
                         _console_print(f"[TRANSLATION_ERROR gen={expected_gen}] {source_line}")
                         if overlay is not None:
                             overlay.set_text(t("overlay.warn_error"))
+                        if trace_logger is not None:
+                            trace_logger.record_event(
+                                event="error",
+                                subtitle_mode=captured_sub_mode,
+                                color_mode=captured_col_mode,
+                                temporal_stabilization=captured_temp_stab,
+                                ocr_raw=captured_raw,
+                                ocr_clean=source_line,
+                                source="llm",
+                                provider=",".join(p.name for p in router.providers),
+                                model="",
+                                latency_ms=0.0,
+                                translation="",
+                                error_detail="all_providers_failed",
+                            )
 
                 task = asyncio.create_task(_translate_and_guard(event.text, gen_id))
                 bg_tasks.add(task)
@@ -259,6 +342,21 @@ def handle_events(
                 _console_print(f"[NO_API_KEY] {event.text}")
                 if overlay is not None and is_running():
                     overlay.set_text(t("overlay.warn_no_key"))
+                if trace_logger is not None:
+                    trace_logger.record_event(
+                        event="error",
+                        subtitle_mode=sub_mode,
+                        color_mode=col_mode,
+                        temporal_stabilization=temp_stab,
+                        ocr_raw=ocr_raw_val,
+                        ocr_clean=event.text,
+                        source="llm",
+                        provider="",
+                        model="",
+                        latency_ms=0.0,
+                        translation="",
+                        error_detail="no_api_provider_configured",
+                    )
             logger.debug("segment line=%d early=%s full=%r", event.line_id, event.early, event.full_text)
         elif isinstance(event, LineInterrupted):
             router.next_generation()
@@ -349,10 +447,13 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
         return 2
 
     overlay: SubtitleOverlay | None = None
+    ocr_preview: OcrDebugPreviewWindow | None = None
     selector: RegionSelectorController | None = None
     hotkey: GlobalHotkeyFilter | None = None
+    hotkey_f10: GlobalHotkeyFilter | None = None
     tray: SystemTrayController | None = None
     settings_win: SettingsWindow | None = None
+    trace_logger = SessionTraceLogger(enabled=app_cfg.session_trace_enabled)
 
     # GUI mode starts paused by design until user clicks Start Translation (CLI --no-overlay runs immediately)
     translation_running = bool(args.no_overlay) or INITIAL_TRANSLATION_RUNNING
@@ -465,14 +566,56 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             lambda reg: overlay.set_region(reg, selector.settings.monitor) if overlay is not None else None
         )
 
-        hotkey = GlobalHotkeyFilter(on_f9_pressed)
-        hotkey.register()
+        hotkey = GlobalHotkeyFilter(on_f9_pressed, hotkey_id=HOTKEY_ID_F9)
+        hotkey.register(VK_F9)
+
+        ocr_preview = OcrDebugPreviewWindow()
+        if app_cfg.ocr_debug_preview:
+            ocr_preview.set_preview_enabled(True)
+
+        def on_f10_pressed() -> None:
+            if not translation_running and trace_logger.last_snapshot is None:
+                return
+            trace_logger.bookmark_last_event(
+                context_turns=router.context.history,
+                fallback_mode=app_cfg.subtitle_mode,
+                fallback_color_mode=app_cfg.color_mode,
+                fallback_temporal_stab=app_cfg.temporal_stabilization,
+                fallback_ocr_raw=ocr.last_raw_text,
+                fallback_ocr_clean=ocr.last_clean_text,
+            )
+            logger.info("F10 bookmark written to %s", trace_logger.bookmarks_path)
+            if settings_win is not None:
+                settings_win.show_transient_feedback(t("feedback.bookmarked"))
+            if overlay is not None and translation_running:
+                overlay.flash_badge(t("overlay.badge_f10"))
+
+        hotkey_f10 = GlobalHotkeyFilter(on_f10_pressed, hotkey_id=HOTKEY_ID_F10)
+        hotkey_f10.register(VK_F10)
 
         settings_win = SettingsWindow(
             settings=app_cfg,
             on_toggle_f9=on_f9_pressed,
             translation_running=translation_running,
+            logs_dir=trace_logger.logs_dir,
         )
+
+        def on_ocr_preview_checkbox_toggled(enabled: bool) -> None:
+            app_cfg.ocr_debug_preview = bool(enabled)
+            if ocr_preview is not None:
+                ocr_preview.set_preview_enabled(bool(enabled))
+
+        def on_ocr_preview_user_closed() -> None:
+            app_cfg.ocr_debug_preview = False
+            if settings_win is not None:
+                settings_win.set_ocr_preview_checked(False)
+            try:
+                save_app_settings(app_cfg)
+            except OSError:
+                pass
+
+        ocr_preview.user_closed.connect(on_ocr_preview_user_closed)
+        settings_win.ocr_preview_toggled.connect(on_ocr_preview_checkbox_toggled)
         settings_win.settings_saved.connect(pending_settings.append)
         settings_win.toggle_translation_requested.connect(toggle_translation_running)
         settings_win.window_closed.connect(stop.set)
@@ -558,6 +701,15 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                 context_mgr.target_lang = new_cfg.target_lang
                 context_mgr.reload_glossary(new_cfg.active_profile)
 
+                schedule_ollama_vram_unload_if_changed(
+                    app_cfg.providers,
+                    new_cfg.providers,
+                    bg_tasks,
+                )
+                trace_logger.enabled = bool(new_cfg.session_trace_enabled)
+                if ocr_preview is not None:
+                    ocr_preview.set_preview_enabled(bool(new_cfg.ocr_debug_preview))
+
                 await router.aclose()
                 new_providers = build_providers_from_settings(
                     new_cfg.providers, target_lang=new_cfg.target_lang
@@ -605,6 +757,8 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             if image is None:
                 events = debouncer.tick(loop.time())
                 stats.record_frame(None)
+                if ocr_preview is not None and ocr_preview.isVisible():
+                    ocr_preview.update_state_only(debouncer.display_state)
             else:
                 try:
                     text = await ocr.extract_text(image)
@@ -612,7 +766,23 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                     logger.warning("OCR failed on a frame: %s", exc)
                     text = None
                 stats.record_frame((time.perf_counter() - started) * 1000)
+                if text is not None and ocr.was_last_garbage:
+                    trace_logger.record_event(
+                        event="ocr_garbage",
+                        subtitle_mode=app_cfg.subtitle_mode,
+                        color_mode=app_cfg.color_mode,
+                        temporal_stabilization=app_cfg.temporal_stabilization,
+                        ocr_raw=ocr.last_raw_text,
+                        ocr_clean="",
+                    )
                 events = debouncer.tick(loop.time()) if text is None else debouncer.update(text, loop.time())
+                if ocr_preview is not None and ocr_preview.isVisible():
+                    ocr_preview.update_preview(
+                        image,
+                        ocr.last_raw_text,
+                        ocr.last_clean_text,
+                        debouncer.display_state,
+                    )
             handle_events(
                 events,
                 overlay,
@@ -620,6 +790,13 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                 router,
                 bg_tasks,
                 is_running=lambda: translation_running,
+                trace_logger=trace_logger,
+                trace_context={
+                    "subtitle_mode": app_cfg.subtitle_mode,
+                    "color_mode": app_cfg.color_mode,
+                    "temporal_stabilization": app_cfg.temporal_stabilization,
+                    "ocr_raw": ocr.last_raw_text,
+                },
             )
             stats.maybe_log()
 
@@ -641,8 +818,12 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
             settings_win.force_close()
         if tray is not None:
             tray.close()
+        if hotkey_f10 is not None:
+            hotkey_f10.unregister()
         if hotkey is not None:
             hotkey.unregister()
+        if ocr_preview is not None:
+            ocr_preview.force_close()
         if selector is not None:
             selector.close()
         if overlay is not None:

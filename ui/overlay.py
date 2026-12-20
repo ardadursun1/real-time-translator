@@ -181,6 +181,11 @@ class SubtitleOverlay(QWidget):
         self._throttle_timer.setSingleShot(True)
         self._throttle_timer.timeout.connect(self._flush_throttled_stream)
 
+        self._badge_text = ""
+        self._badge_timer = QTimer(self)
+        self._badge_timer.setSingleShot(True)
+        self._badge_timer.timeout.connect(self._clear_badge)
+
         self._stream_text_signal.connect(self._on_stream_text)
         self._final_text_signal.connect(self._on_final_text)
         self._clear_text_signal.connect(self._on_clear_text)
@@ -305,8 +310,25 @@ class SubtitleOverlay(QWidget):
             self._text = ""
             self.update()
 
+    def flash_badge(self, label: str, duration_ms: int = 1200) -> None:
+        """Briefly display a tiny non-intrusive corner badge (e.g. F10 bookmark confirmation)."""
+        self._badge_text = label.strip()
+        if not self._badge_text:
+            return
+        if not self.isVisible():
+            self.show()
+            self._enforce_native_flags()
+        self._badge_timer.start(max(200, int(duration_ms)))
+        self.update()
+
+    def _clear_badge(self) -> None:
+        if self._badge_text:
+            self._badge_text = ""
+            self.update()
+
     def closeEvent(self, event) -> None:  # noqa: N802
         self._throttle_timer.stop()
+        self._badge_timer.stop()
         self._pending_stream_text = None
         super().closeEvent(event)
 
@@ -342,7 +364,7 @@ class SubtitleOverlay(QWidget):
         return lines
 
     def paintEvent(self, _event) -> None:  # noqa: N802
-        if not self._text:
+        if not self._text and not self._badge_text:
             return
 
         painter = QPainter(self)
@@ -350,6 +372,22 @@ class SubtitleOverlay(QWidget):
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing
         )
         rect = self.rect()
+
+        if self._badge_text:
+            badge_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
+            painter.setFont(badge_font)
+            bfm = painter.fontMetrics()
+            bw = bfm.horizontalAdvance(self._badge_text) + 16
+            bh = bfm.height() + 8
+            brect = QRect(max(4, rect.right() - bw - 6), rect.top() + 4, bw, bh)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(210, 125, 18, 225))
+            painter.drawRoundedRect(brect, 6.0, 6.0)
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(brect, Qt.AlignmentFlag.AlignCenter, self._badge_text)
+
+        if not self._text:
+            return
         pad_x, pad_y = 18, 10
         avail_w = max(40, rect.width() - pad_x * 2)
 

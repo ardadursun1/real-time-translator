@@ -140,6 +140,13 @@ class SubtitleDebouncer:
         return self._state
 
     @property
+    def display_state(self) -> str:
+        """Human-readable diagnostic state label for live OCR preview."""
+        if self._cfg.mode is SubtitleMode.VIDEO and self._video_pending_text:
+            return "VIDEO_CONFIRM"
+        return self._state.value.upper()
+
+    @property
     def mode(self) -> SubtitleMode:
         return self._cfg.mode
 

@@ -117,16 +117,29 @@ class BaseOCR(ABC):
     """Common interface for all OCR engines."""
 
     name: str = "base"
+    last_raw_text: str = ""
+    last_clean_text: str = ""
+    was_last_garbage: bool = False
 
     async def extract_text(self, image: np.ndarray) -> str:
         """Recognize text in a preprocessed grayscale image and return sanitized, noise-filtered text."""
         if image is None or image.size == 0:
+            self.last_raw_text = ""
+            self.last_clean_text = ""
+            self.was_last_garbage = False
             return ""
         raw = await self._recognize(image)
         if not raw or not raw.strip():
+            self.last_raw_text = ""
+            self.last_clean_text = ""
+            self.was_last_garbage = False
             return ""
+        raw_single_line = " ".join(raw.split())
         sanitized = sanitize_text(raw)
         filtered = filter_ocr_garbage(sanitized)
+        self.last_raw_text = raw_single_line
+        self.last_clean_text = filtered
+        self.was_last_garbage = not bool(filtered)
         if not filtered:
             logger.debug("Filtered OCR garbage (%s): raw=%r sanitized=%r", self.name, raw, sanitized)
         return filtered

@@ -6,11 +6,22 @@ import logging
 import os
 import re
 import tempfile
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRect, Qt, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QObject, QRect, Qt, QUrl, Signal
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QPainter,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -39,8 +50,14 @@ from core.i18n import UI_LANGUAGE_OPTIONS, get_i18n, set_language, t
 from core.ocr import available_languages, is_rapidocr_available
 from core.preprocess import ColorMode
 from core.router import RoutingStrategy, _is_safe_endpoint_url
+from core.session_trace import DEFAULT_LOGS_DIR
 from core.zero_cost_filter import DEFAULT_PROFILE
-from providers.ollama_provider import DEFAULT_OLLAMA_KEEP_ALIVE, normalize_ollama_keep_alive
+from providers.ollama_provider import (
+    DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OLLAMA_KEEP_ALIVE,
+    fetch_ollama_models_sync,
+    normalize_ollama_keep_alive,
+)
 from providers.openai_provider import NVIDIA_NIM_BASE_URL, OPENAI_DEFAULT_BASE_URL
 from ui.overlay import OverlayStyle
 from ui.region_selector import DEFAULT_SETTINGS_PATH
@@ -121,6 +138,8 @@ class AppSettings:
     ocr_engine: str = "winrt"
     color_mode: str = ColorMode.GRAY.value
     temporal_stabilization: bool = False
+    ocr_debug_preview: bool = False
+    session_trace_enabled: bool = True
     overlay_style: str = OverlayStyle.BAND.value
     font_size: int = 20
     fps: int = 12
@@ -250,6 +269,10 @@ def load_app_settings(path: Path = DEFAULT_SETTINGS_PATH) -> AppSettings:
         settings.color_mode = raw["color_mode"].strip()
     if isinstance(raw.get("temporal_stabilization"), bool):
         settings.temporal_stabilization = raw["temporal_stabilization"]
+    if isinstance(raw.get("ocr_debug_preview"), bool):
+        settings.ocr_debug_preview = raw["ocr_debug_preview"]
+    if isinstance(raw.get("session_trace_enabled"), bool):
+        settings.session_trace_enabled = raw["session_trace_enabled"]
     if isinstance(raw.get("overlay_style"), str) and raw["overlay_style"].strip() in {s.value for s in OverlayStyle}:
         settings.overlay_style = raw["overlay_style"].strip()
     if isinstance(raw.get("font_size"), int):
@@ -298,6 +321,8 @@ def save_app_settings(settings: AppSettings, path: Path = DEFAULT_SETTINGS_PATH)
             "ocr_engine": settings.ocr_engine.strip() or "winrt",
             "color_mode": settings.color_mode.strip() or ColorMode.GRAY.value,
             "temporal_stabilization": bool(settings.temporal_stabilization),
+            "ocr_debug_preview": bool(settings.ocr_debug_preview),
+            "session_trace_enabled": bool(settings.session_trace_enabled),
             "overlay_style": settings.overlay_style.strip() or OverlayStyle.BAND.value,
             "font_size": int(settings.font_size),
             "fps": int(settings.fps),
@@ -371,7 +396,9 @@ class SettingsWindow(QWidget):
 
     settings_saved = Signal(AppSettings)
     toggle_translation_requested = Signal()
+    ocr_preview_toggled = Signal(bool)
     window_closed = Signal()
+    _ollama_models_loaded = Signal(int, list)
 
     def __init__(
         self,
@@ -380,6 +407,8 @@ class SettingsWindow(QWidget):
         translation_running: bool = False,
         settings_path: Path = DEFAULT_SETTINGS_PATH,
         profiles_dir: Path = PROFILES_DIR,
+        logs_dir: Path = DEFAULT_LOGS_DIR,
+        ollama_fetcher: Callable[[str], list[str]] = fetch_ollama_models_sync,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -388,10 +417,15 @@ class SettingsWindow(QWidget):
         self._translation_running = translation_running
         self._closing_emitted = False
         self._has_saved_feedback = False
+        self._did_auto_ollama_probe = False
+        self._ollama_probe_seq = 0
         self._settings_path = settings_path
         self._profiles_dir = profiles_dir
+        self._logs_dir = logs_dir
+        self._ollama_fetcher = ollama_fetcher
         self._secret_fields: list[_SecretField] = []
         self._i18n_Labels: list[tuple[QLabel, str]] = []
+        self._ollama_models_loaded.connect(self._on_ollama_models_loaded)
 
         self.setWindowFlags(
             Qt.WindowType.Window
@@ -540,6 +574,9 @@ class SettingsWindow(QWidget):
             ],
         )
         self._temporal_stab_chk.setText(t("chk.temporal_stab"))
+        self._ocr_preview_chk.setText(t("chk.ocr_preview"))
+        self._session_trace_chk.setText(t("chk.session_trace"))
+        self._open_trace_btn.setText(t("btn.open_trace_logs"))
         self._update_combo_texts(
             self._strategy_combo,
             [
@@ -567,6 +604,8 @@ class SettingsWindow(QWidget):
         self._nim_fast_model_edit.setPlaceholderText(t("placeholder.nim_fast"))
         self._ollama_enabled_chk.setText(t("chk.ollama_enable"))
         self._ollama_stream_chk.setText(t("chk.ollama_stream"))
+        self._ollama_refresh_btn.setText(t("btn.refresh_models"))
+        self._ollama_refresh_btn.setToolTip(t("tooltip.refresh_models"))
         keep_alive_edit = self._ollama_keep_alive_combo.lineEdit()
         if keep_alive_edit is not None:
             keep_alive_edit.setPlaceholderText(t("placeholder.ollama_keep_alive"))
@@ -600,6 +639,68 @@ class SettingsWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._did_auto_ollama_probe:
+            self._did_auto_ollama_probe = True
+            if self._ollama_enabled_chk.isChecked():
+                self.refresh_ollama_models()
+
+    def set_ocr_preview_checked(self, checked: bool) -> None:
+        """Sync OCR Debug Preview checkbox when the preview window is closed via X."""
+        self._ocr_preview_chk.blockSignals(True)
+        self._ocr_preview_chk.setChecked(bool(checked))
+        self._ocr_preview_chk.blockSignals(False)
+
+    def show_transient_feedback(self, message: str) -> None:
+        """Show brief status feedback (e.g. F10 bookmark saved) in the top status bar."""
+        self._has_saved_feedback = False
+        self._save_feedback_label.setText(message)
+
+    def refresh_ollama_models(self) -> None:
+        """Query local Ollama /api/tags on a background thread without blocking Qt UI."""
+        base_url = self._ollama_url_edit.text().strip() or DEFAULT_OLLAMA_BASE_URL
+        self._ollama_probe_seq += 1
+        req_id = self._ollama_probe_seq
+        self._ollama_refresh_btn.setEnabled(False)
+
+        def _worker() -> None:
+            models = self._ollama_fetcher(base_url)
+            self._ollama_models_loaded.emit(req_id, models)
+
+        worker_thread = threading.Thread(
+            target=_worker,
+            name="ollama-tags-probe",
+            daemon=True,
+        )
+        worker_thread.start()
+
+    def _on_ollama_models_loaded(self, req_id: int, models: list) -> None:
+        self._ollama_refresh_btn.setEnabled(True)
+        if self._closing_emitted or req_id != self._ollama_probe_seq:
+            return
+        if not models:
+            return
+        current = self._ollama_model_combo.currentText().strip()
+        ordered: list[str] = []
+        for candidate in ([current] if current else []) + [str(m).strip() for m in models]:
+            if candidate and candidate not in ordered:
+                ordered.append(candidate)
+        if not ordered:
+            return
+        self._ollama_model_combo.blockSignals(True)
+        self._ollama_model_combo.clear()
+        self._ollama_model_combo.addItems(ordered)
+        self._ollama_model_combo.setCurrentText(current or ordered[0])
+        self._ollama_model_combo.blockSignals(False)
+
+    def _on_open_trace_logs_clicked(self) -> None:
+        try:
+            self._logs_dir.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._logs_dir.resolve())))
+        except OSError as exc:
+            logger.warning("Could not open trace logs directory %s: %s", self._logs_dir, exc)
 
     def reload_settings(self, settings: AppSettings) -> None:
         self._settings = settings
@@ -676,6 +777,10 @@ class SettingsWindow(QWidget):
         self._temporal_stab_chk = QCheckBox()
         ocr_form.addRow(self._lbl("label.temporal_stab"), self._temporal_stab_chk)
 
+        self._ocr_preview_chk = QCheckBox()
+        self._ocr_preview_chk.toggled.connect(self.ocr_preview_toggled.emit)
+        ocr_form.addRow(self._lbl("label.ocr_preview"), self._ocr_preview_chk)
+
         self._fps_spin = QSpinBox()
         self._fps_spin.setRange(5, 30)
         self._fps_spin.setSuffix(" FPS")
@@ -704,6 +809,15 @@ class SettingsWindow(QWidget):
         self._font_spin.setRange(12, 48)
         self._font_spin.setSuffix(" pt")
         routing_form.addRow(self._lbl("label.font_size"), self._font_spin)
+
+        trace_row = QHBoxLayout()
+        trace_row.setContentsMargins(0, 0, 0, 0)
+        self._session_trace_chk = QCheckBox()
+        self._open_trace_btn = QPushButton()
+        self._open_trace_btn.clicked.connect(self._on_open_trace_logs_clicked)
+        trace_row.addWidget(self._session_trace_chk, 1)
+        trace_row.addWidget(self._open_trace_btn)
+        routing_form.addRow(self._lbl("label.diagnostics"), trace_row)
         layout.addWidget(self._routing_group)
 
         self._tip_label = QLabel()
@@ -778,14 +892,26 @@ class SettingsWindow(QWidget):
         self._ollama_enabled_chk = QCheckBox()
         self._ollama_stream_chk = QCheckBox()
         self._ollama_url_edit = QLineEdit()
-        self._ollama_model_edit = QLineEdit()
+
+        model_row = QHBoxLayout()
+        model_row.setContentsMargins(0, 0, 0, 0)
+        model_row.setSpacing(6)
+        self._ollama_model_combo = QComboBox()
+        self._ollama_model_combo.setEditable(True)
+        self._ollama_model_edit = self._ollama_model_combo.lineEdit()
+        self._ollama_refresh_btn = QPushButton()
+        self._ollama_refresh_btn.setFixedWidth(84)
+        self._ollama_refresh_btn.clicked.connect(self.refresh_ollama_models)
+        model_row.addWidget(self._ollama_model_combo, 1)
+        model_row.addWidget(self._ollama_refresh_btn)
+
         self._ollama_keep_alive_combo = QComboBox()
         self._ollama_keep_alive_combo.setEditable(True)
         self._ollama_keep_alive_combo.addItems(["5m", "15m", "30m", "60m", "0"])
         ollama_form.addRow("", self._ollama_enabled_chk)
         ollama_form.addRow("", self._ollama_stream_chk)
         ollama_form.addRow(self._lbl("label.base_url"), self._ollama_url_edit)
-        ollama_form.addRow(self._lbl("label.model"), self._ollama_model_edit)
+        ollama_form.addRow(self._lbl("label.model"), model_row)
         ollama_form.addRow(self._lbl("label.ollama_keep_alive"), self._ollama_keep_alive_combo)
         vbox.addWidget(self._ollama_box)
 
@@ -840,6 +966,10 @@ class SettingsWindow(QWidget):
         self._set_combo_by_data(self._ocr_engine_combo, s.ocr_engine)
         self._set_combo_by_data(self._color_combo, s.color_mode)
         self._temporal_stab_chk.setChecked(bool(s.temporal_stabilization))
+        self._ocr_preview_chk.blockSignals(True)
+        self._ocr_preview_chk.setChecked(bool(s.ocr_debug_preview))
+        self._ocr_preview_chk.blockSignals(False)
+        self._session_trace_chk.setChecked(bool(s.session_trace_enabled))
         self._set_combo_by_data(self._strategy_combo, s.strategy)
         self._context_window_spin.setValue(max(0, min(5, int(s.context_window))))
         self._set_combo_by_data(self._style_combo, s.overlay_style)
@@ -873,7 +1003,10 @@ class SettingsWindow(QWidget):
         self._ollama_enabled_chk.setChecked(bool(ollama.get("enabled", False)))
         self._ollama_stream_chk.setChecked(bool(ollama.get("stream", True)))
         self._ollama_url_edit.setText(str(ollama.get("base_url", "http://127.0.0.1:11434")).strip())
-        self._ollama_model_edit.setText(str(ollama.get("model", "llama3.1:8b")).strip())
+        saved_ollama_model = str(ollama.get("model", "llama3.1:8b")).strip() or "llama3.1:8b"
+        if self._ollama_model_combo.findText(saved_ollama_model) < 0:
+            self._ollama_model_combo.addItem(saved_ollama_model)
+        self._ollama_model_combo.setCurrentText(saved_ollama_model)
         self._ollama_keep_alive_combo.setCurrentText(
             normalize_ollama_keep_alive(ollama.get("keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE))
         )
@@ -1033,7 +1166,7 @@ class SettingsWindow(QWidget):
             "ollama": {
                 "enabled": self._ollama_enabled_chk.isChecked(),
                 "base_url": ollama_url,
-                "model": self._ollama_model_edit.text().strip() or "llama3.1:8b",
+                "model": self._ollama_model_combo.currentText().strip() or "llama3.1:8b",
                 "stream": self._ollama_stream_chk.isChecked(),
                 "keep_alive": normalize_ollama_keep_alive(
                     self._ollama_keep_alive_combo.currentText()
@@ -1049,6 +1182,8 @@ class SettingsWindow(QWidget):
             ocr_engine=selected_ocr,
             color_mode=str(self._color_combo.currentData() or ColorMode.GRAY.value).strip(),
             temporal_stabilization=self._temporal_stab_chk.isChecked(),
+            ocr_debug_preview=self._ocr_preview_chk.isChecked(),
+            session_trace_enabled=self._session_trace_chk.isChecked(),
             overlay_style=str(self._style_combo.currentData() or OverlayStyle.BAND.value).strip(),
             font_size=int(self._font_spin.value()),
             fps=int(self._fps_spin.value()),
