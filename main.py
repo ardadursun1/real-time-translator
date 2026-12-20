@@ -206,12 +206,18 @@ def handle_events(
                 )
                 if overlay is not None and is_running():
                     overlay.set_text(display_text)
-                router.context.record_turn(event.text, display_text)
             elif router.providers:
                 gen_id = router.next_generation()
 
                 def _on_router_update(out: RouterOutput) -> None:
-                    if not is_running():
+                    if not is_running() or out.generation_id != router.generation_id:
+                        return
+                    if out.is_partial:
+                        if overlay is not None:
+                            if hasattr(overlay, "set_streaming_text"):
+                                overlay.set_streaming_text(out.translated_text)
+                            else:
+                                overlay.set_text(out.translated_text)
                         return
                     tag = "REFINE" if out.is_refinement else "API"
                     _console_print(
@@ -358,6 +364,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
     zero_cost = ZeroCostFilter(game_profile=app_cfg.active_profile)
     context_mgr = ContextManager(
         game_profile=app_cfg.active_profile,
+        window_size=app_cfg.context_window,
         source_lang=app_cfg.source_lang,
         target_lang=app_cfg.target_lang,
     )
@@ -535,6 +542,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                     zero_cost.close()
                     zero_cost = ZeroCostFilter(game_profile=new_cfg.active_profile)
 
+                context_mgr.set_window_size(new_cfg.context_window)
                 context_mgr.source_lang = new_cfg.source_lang
                 context_mgr.target_lang = new_cfg.target_lang
                 context_mgr.reload_glossary(new_cfg.active_profile)

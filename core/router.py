@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -14,11 +15,17 @@ from rapidfuzz import fuzz
 
 from core.context_manager import ContextManager
 from core.judge import LocalJudge
-from providers.base import BaseProvider, ProviderError, ProviderTier, TranslationCandidate
+from providers.base import (
+    BaseProvider,
+    ProviderError,
+    ProviderTier,
+    StreamPartialCallback,
+    TranslationCandidate,
+)
 from providers.claude_provider import ClaudeProvider
 from providers.deepl_provider import DeepLProvider
 from providers.gemini_provider import GeminiProvider
-from providers.ollama_provider import OllamaProvider
+from providers.ollama_provider import DEFAULT_OLLAMA_KEEP_ALIVE, OllamaProvider
 from providers.openai_provider import (
     GROQ_BASE_URL, NVIDIA_NIM_BASE_URL, OPENAI_DEFAULT_BASE_URL, OPENROUTER_BASE_URL,
     OpenAICompatibleProvider,
@@ -57,6 +64,7 @@ class RouterOutput:
     latency_ms: float
     judge_score: int
     is_refinement: bool = False
+    is_partial: bool = False
 
 
 OnTranslationUpdate = Callable[[RouterOutput], None]
@@ -180,10 +188,18 @@ class TranslationRouter:
         text: str,
         sys_prompt: str,
         glossary: dict[str, str],
+        on_partial: StreamPartialCallback | None = None,
     ) -> asyncio.Task[TranslationCandidate]:
-        task = asyncio.create_task(
-            provider.translate(text, system_prompt=sys_prompt, glossary=glossary)
-        )
+        if on_partial is not None and provider.supports_streaming:
+            coro = provider.translate_stream(
+                text,
+                system_prompt=sys_prompt,
+                glossary=glossary,
+                on_partial=on_partial,
+            )
+        else:
+            coro = provider.translate(text, system_prompt=sys_prompt, glossary=glossary)
+        task = asyncio.create_task(coro)
         self._active_tasks.add(task)
         task.add_done_callback(self._active_tasks.discard)
         return task
@@ -206,7 +222,38 @@ class TranslationRouter:
         for provider in ordered:
             if self._is_stale(gen_id):
                 return None
-            task = self._spawn_provider_task(provider, text, sys_prompt, glossary)
+
+            partial_cb: StreamPartialCallback | None = None
+            if provider.supports_streaming:
+                stream_started = time.perf_counter()
+
+                def _emit_partial(
+                    partial_text: str,
+                    prov_name: str = provider.name,
+                    started_at: float = stream_started,
+                ) -> None:
+                    if self._is_stale(gen_id) or not partial_text:
+                        return
+                    on_update(
+                        RouterOutput(
+                            source_text=text,
+                            translated_text=partial_text,
+                            provider_name=prov_name,
+                            strategy=self.strategy,
+                            complexity=complexity,
+                            generation_id=gen_id,
+                            latency_ms=(time.perf_counter() - started_at) * 1000.0,
+                            judge_score=0,
+                            is_refinement=False,
+                            is_partial=True,
+                        )
+                    )
+
+                partial_cb = _emit_partial
+
+            task = self._spawn_provider_task(
+                provider, text, sys_prompt, glossary, on_partial=partial_cb
+            )
             try:
                 cand = await task
             except (ProviderError, asyncio.CancelledError) as exc:
@@ -593,7 +640,26 @@ def build_providers_from_settings(
             logger.warning("Rejected non-local HTTP Ollama URL; reverting to http://127.0.0.1:11434.")
             ollama_url = "http://127.0.0.1:11434"
         ollama_model = _pick("ollama", "model", "OLLAMA_MODEL", "llama3.1:8b")
-        providers.append(OllamaProvider(model=ollama_model, base_url=ollama_url, client=client))
+        ollama_keep_alive = _pick(
+            "ollama", "keep_alive", "OLLAMA_KEEP_ALIVE", DEFAULT_OLLAMA_KEEP_ALIVE
+        )
+        if "stream" in ollama_cfg and ollama_cfg["stream"] is not None:
+            ollama_stream = bool(ollama_cfg.get("stream"))
+        else:
+            ollama_stream = os.getenv("OLLAMA_STREAM", "true").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+            )
+        providers.append(
+            OllamaProvider(
+                model=ollama_model,
+                base_url=ollama_url,
+                keep_alive=ollama_keep_alive,
+                stream_enabled=ollama_stream,
+                client=client,
+            )
+        )
 
     return providers
 

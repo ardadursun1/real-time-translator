@@ -33,12 +33,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.context_manager import PROFILES_DIR
+from core.context_manager import DEFAULT_WINDOW_SIZE, PROFILES_DIR
 from core.i18n import UI_LANGUAGE_OPTIONS, get_i18n, set_language, t
 from core.ocr import available_languages, is_rapidocr_available
 from core.preprocess import ColorMode
 from core.router import RoutingStrategy, _is_safe_endpoint_url
 from core.zero_cost_filter import DEFAULT_PROFILE
+from providers.ollama_provider import DEFAULT_OLLAMA_KEEP_ALIVE, normalize_ollama_keep_alive
 from providers.openai_provider import NVIDIA_NIM_BASE_URL, OPENAI_DEFAULT_BASE_URL
 from ui.overlay import OverlayStyle
 from ui.region_selector import DEFAULT_SETTINGS_PATH
@@ -76,6 +77,10 @@ def default_providers_config() -> dict[str, dict]:
             "enabled": os.getenv("OLLAMA_ENABLED", "").strip().lower() in ("1", "true", "yes"),
             "base_url": os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip() or "http://127.0.0.1:11434",
             "model": os.getenv("OLLAMA_MODEL", "llama3.1:8b").strip() or "llama3.1:8b",
+            "stream": os.getenv("OLLAMA_STREAM", "true").strip().lower() not in ("0", "false", "no"),
+            "keep_alive": normalize_ollama_keep_alive(
+                os.getenv("OLLAMA_KEEP_ALIVE", DEFAULT_OLLAMA_KEEP_ALIVE)
+            ),
         },
     }
 
@@ -99,6 +104,8 @@ def sanitize_providers_config(raw_providers: dict[str, dict] | None) -> dict[str
                 if key == "api_key":
                     # Keep empty string when blank so .env fallback is never clobbered
                     defaults[key] = val_str
+                elif sec_name == "ollama" and key == "keep_alive":
+                    defaults[key] = normalize_ollama_keep_alive(val_str)
                 elif val_str:
                     defaults[key] = val_str
     return merged
@@ -116,6 +123,7 @@ class AppSettings:
     font_size: int = 20
     fps: int = 12
     strategy: str = RoutingStrategy.PROGRESSIVE.value
+    context_window: int = DEFAULT_WINDOW_SIZE
     active_profile: str = DEFAULT_PROFILE
     providers: dict[str, dict] = field(default_factory=default_providers_config)
 
@@ -246,6 +254,8 @@ def load_app_settings(path: Path = DEFAULT_SETTINGS_PATH) -> AppSettings:
         settings.fps = max(1, min(30, raw["fps"]))
     if isinstance(raw.get("strategy"), str) and raw["strategy"].strip() in {s.value for s in RoutingStrategy}:
         settings.strategy = raw["strategy"].strip()
+    if isinstance(raw.get("context_window"), int) and not isinstance(raw.get("context_window"), bool):
+        settings.context_window = max(0, min(5, raw["context_window"]))
     if isinstance(raw.get("active_profile"), str):
         try:
             settings.active_profile = validate_profile_name(raw["active_profile"])
@@ -287,6 +297,7 @@ def save_app_settings(settings: AppSettings, path: Path = DEFAULT_SETTINGS_PATH)
             "font_size": int(settings.font_size),
             "fps": int(settings.fps),
             "strategy": settings.strategy.strip() or RoutingStrategy.PROGRESSIVE.value,
+            "context_window": max(0, min(5, int(settings.context_window))),
             "active_profile": validate_profile_name(settings.active_profile),
             "providers": clean_providers,
         }
@@ -525,6 +536,8 @@ class SettingsWindow(QWidget):
                 (RoutingStrategy.SMART_SINGLE.value, t("strategy.smart_single")),
             ],
         )
+        self._context_window_spin.setSpecialValueText(t("spin.context_off"))
+        self._context_window_spin.setSuffix(t("spin.context_suffix"))
         self._update_combo_texts(
             self._style_combo,
             [
@@ -541,6 +554,10 @@ class SettingsWindow(QWidget):
         self._ollama_box.setTitle(t("group.ollama"))
         self._nim_fast_model_edit.setPlaceholderText(t("placeholder.nim_fast"))
         self._ollama_enabled_chk.setText(t("chk.ollama_enable"))
+        self._ollama_stream_chk.setText(t("chk.ollama_stream"))
+        keep_alive_edit = self._ollama_keep_alive_combo.lineEdit()
+        if keep_alive_edit is not None:
+            keep_alive_edit.setPlaceholderText(t("placeholder.ollama_keep_alive"))
         for sf in self._secret_fields:
             sf.retranslate()
 
@@ -657,6 +674,10 @@ class SettingsWindow(QWidget):
         self._strategy_combo.addItem("", RoutingStrategy.SMART_SINGLE.value)
         routing_form.addRow(self._lbl("label.strategy"), self._strategy_combo)
 
+        self._context_window_spin = QSpinBox()
+        self._context_window_spin.setRange(0, 5)
+        routing_form.addRow(self._lbl("label.context_window"), self._context_window_spin)
+
         self._style_combo = QComboBox()
         self._style_combo.addItem("", OverlayStyle.BAND.value)
         self._style_combo.addItem("", OverlayStyle.OUTLINE.value)
@@ -738,11 +759,17 @@ class SettingsWindow(QWidget):
         self._ollama_box = QGroupBox()
         ollama_form = QFormLayout(self._ollama_box)
         self._ollama_enabled_chk = QCheckBox()
+        self._ollama_stream_chk = QCheckBox()
         self._ollama_url_edit = QLineEdit()
         self._ollama_model_edit = QLineEdit()
+        self._ollama_keep_alive_combo = QComboBox()
+        self._ollama_keep_alive_combo.setEditable(True)
+        self._ollama_keep_alive_combo.addItems(["5m", "15m", "30m", "60m", "0"])
         ollama_form.addRow("", self._ollama_enabled_chk)
+        ollama_form.addRow("", self._ollama_stream_chk)
         ollama_form.addRow(self._lbl("label.base_url"), self._ollama_url_edit)
         ollama_form.addRow(self._lbl("label.model"), self._ollama_model_edit)
+        ollama_form.addRow(self._lbl("label.ollama_keep_alive"), self._ollama_keep_alive_combo)
         vbox.addWidget(self._ollama_box)
 
         vbox.addStretch(1)
@@ -796,6 +823,7 @@ class SettingsWindow(QWidget):
         self._set_combo_by_data(self._color_combo, s.color_mode)
         self._temporal_stab_chk.setChecked(bool(s.temporal_stabilization))
         self._set_combo_by_data(self._strategy_combo, s.strategy)
+        self._context_window_spin.setValue(max(0, min(5, int(s.context_window))))
         self._set_combo_by_data(self._style_combo, s.overlay_style)
         self._fps_spin.setValue(s.fps)
         self._font_spin.setValue(s.font_size)
@@ -825,8 +853,12 @@ class SettingsWindow(QWidget):
 
         ollama = p.get("ollama", {})
         self._ollama_enabled_chk.setChecked(bool(ollama.get("enabled", False)))
+        self._ollama_stream_chk.setChecked(bool(ollama.get("stream", True)))
         self._ollama_url_edit.setText(str(ollama.get("base_url", "http://127.0.0.1:11434")).strip())
         self._ollama_model_edit.setText(str(ollama.get("model", "llama3.1:8b")).strip())
+        self._ollama_keep_alive_combo.setCurrentText(
+            normalize_ollama_keep_alive(ollama.get("keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE))
+        )
 
         for sf in self._secret_fields:
             sf.retranslate()
@@ -984,6 +1016,10 @@ class SettingsWindow(QWidget):
                 "enabled": self._ollama_enabled_chk.isChecked(),
                 "base_url": ollama_url,
                 "model": self._ollama_model_edit.text().strip() or "llama3.1:8b",
+                "stream": self._ollama_stream_chk.isChecked(),
+                "keep_alive": normalize_ollama_keep_alive(
+                    self._ollama_keep_alive_combo.currentText()
+                ),
             },
         }
 
@@ -998,6 +1034,7 @@ class SettingsWindow(QWidget):
             font_size=int(self._font_spin.value()),
             fps=int(self._fps_spin.value()),
             strategy=str(self._strategy_combo.currentData() or RoutingStrategy.PROGRESSIVE.value).strip(),
+            context_window=int(self._context_window_spin.value()),
             active_profile=profile,
             providers=sanitize_providers_config(raw_providers),
         )

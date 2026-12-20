@@ -4,10 +4,11 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
+import time
 from ctypes import wintypes
 from enum import Enum
 
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QPoint, QRect, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QScreen
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -30,6 +31,8 @@ _SWP_SHOWWINDOW = 0x0040
 
 _WDA_NONE = 0x00000000
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+DEFAULT_STREAM_THROTTLE_MS = 50
 
 
 class OverlayStyle(str, Enum):
@@ -152,6 +155,10 @@ def move_widget_physical(widget: QWidget, region: Region, monitor_index: int = 0
 class SubtitleOverlay(QWidget):
     """Click-through, non-activating subtitle display window excluded from screen capture."""
 
+    _stream_text_signal = Signal(str)
+    _final_text_signal = Signal(str)
+    _clear_text_signal = Signal()
+
     def __init__(
         self,
         region: Region,
@@ -160,12 +167,24 @@ class SubtitleOverlay(QWidget):
         font_family: str = "Segoe UI",
         font_size: int = 20,
         visible: bool = True,
+        stream_throttle_ms: int = DEFAULT_STREAM_THROTTLE_MS,
     ) -> None:
         super().__init__(None)
         self._region = region
         self._monitor_index = monitor_index
         self._style = style
         self._text = ""
+        self._throttle_ms = max(0, int(stream_throttle_ms))
+        self._pending_stream_text: str | None = None
+        self._last_render_ms: float = 0.0
+        self._throttle_timer = QTimer(self)
+        self._throttle_timer.setSingleShot(True)
+        self._throttle_timer.timeout.connect(self._flush_throttled_stream)
+
+        self._stream_text_signal.connect(self._on_stream_text)
+        self._final_text_signal.connect(self._on_final_text)
+        self._clear_text_signal.connect(self._on_clear_text)
+
         self._font = QFont(font_family, font_size, QFont.Weight.Bold)
         self._bg_color = QColor(12, 12, 16, 195)
         self._text_color = QColor(255, 255, 255)
@@ -215,8 +234,33 @@ class SubtitleOverlay(QWidget):
         self._enforce_native_flags()
         self.update()
 
+    @property
+    def current_text(self) -> str:
+        return self._text
+
+    def set_streaming_text(self, text: str) -> None:
+        """Thread-safe throttled (~50 ms) update for live token streaming."""
+        if QThread.currentThread() is self.thread():
+            self._on_stream_text(text)
+        else:
+            self._stream_text_signal.emit(text)
+
     def set_text(self, text: str) -> None:
-        cleaned = text.strip()
+        """Thread-safe immediate update for final translations; cancels any pending stream chunk."""
+        if QThread.currentThread() is self.thread():
+            self._on_final_text(text)
+        else:
+            self._final_text_signal.emit(text)
+
+    def clear_text(self) -> None:
+        """Thread-safe immediate clear; cancels any pending throttled stream chunk."""
+        if QThread.currentThread() is self.thread():
+            self._on_clear_text()
+        else:
+            self._clear_text_signal.emit()
+
+    def _apply_rendered_text(self, cleaned: str, now_ms: float) -> None:
+        self._last_render_ms = now_ms
         if cleaned == self._text:
             return
         self._text = cleaned
@@ -225,10 +269,46 @@ class SubtitleOverlay(QWidget):
             self._enforce_native_flags()
         self.update()
 
-    def clear_text(self) -> None:
+    def _flush_throttled_stream(self) -> None:
+        pending = self._pending_stream_text
+        self._pending_stream_text = None
+        if pending:
+            self._apply_rendered_text(pending, time.monotonic() * 1000.0)
+
+    def _on_stream_text(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned or cleaned == self._text:
+            return
+        now_ms = time.monotonic() * 1000.0
+        elapsed_ms = now_ms - self._last_render_ms
+        if not self._throttle_timer.isActive() and elapsed_ms >= self._throttle_ms:
+            self._pending_stream_text = None
+            self._apply_rendered_text(cleaned, now_ms)
+        else:
+            self._pending_stream_text = cleaned
+            if not self._throttle_timer.isActive():
+                wait_ms = max(1, int(round(self._throttle_ms - elapsed_ms)))
+                self._throttle_timer.start(wait_ms)
+
+    def _on_final_text(self, text: str) -> None:
+        self._throttle_timer.stop()
+        self._pending_stream_text = None
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        self._apply_rendered_text(cleaned, time.monotonic() * 1000.0)
+
+    def _on_clear_text(self) -> None:
+        self._throttle_timer.stop()
+        self._pending_stream_text = None
         if self._text:
             self._text = ""
             self.update()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._throttle_timer.stop()
+        self._pending_stream_text = None
+        super().closeEvent(event)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
