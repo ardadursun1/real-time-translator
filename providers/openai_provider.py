@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import httpx
 
-from providers.base import BaseProvider, ProviderError, ProviderTier
+from providers.base import BaseProvider, ProviderError, ProviderTier, clean_llm_subtitle_output
 
 OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
@@ -21,11 +21,18 @@ class OpenAICompatibleProvider(BaseProvider):
         base_url: str = OPENAI_DEFAULT_BASE_URL,
         name: str = "openai",
         tier: ProviderTier = ProviderTier.CONTEXT,
+        target_lang: str = "tr",
         client: httpx.AsyncClient | None = None,
         timeout_s: float = 6.0,
         extra_body: dict[str, object] | None = None,
     ) -> None:
-        super().__init__(name=name, tier=tier, client=client, timeout_s=timeout_s)
+        super().__init__(
+            name=name,
+            tier=tier,
+            client=client,
+            timeout_s=timeout_s,
+            target_lang=target_lang,
+        )
         if not api_key or not api_key.strip():
             raise ValueError(f"API key is required for provider '{name}'.")
         self._api_key = api_key.strip()
@@ -39,17 +46,18 @@ class OpenAICompatibleProvider(BaseProvider):
         system_prompt: str = "",
         glossary: dict[str, str] | None = None,
     ) -> str:
-        if "riva-translate" in self.model.lower():
+        is_riva_nmt = "riva-translate" in self.model.lower()
+        if is_riva_nmt:
             sys_msg = "en-tr"
+            user_msg = text
         else:
-            sys_msg = system_prompt or (
-                "Sen profesyonel bir altyazı çevirmenisin. Metni doğal Türkçeye çevir; sadece çeviriyi yaz."
-            )
+            sys_msg = system_prompt.strip() if system_prompt else self.default_system_prompt()
+            user_msg = self.frame_user_message(text)
         payload: dict[str, object] = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": sys_msg},
-                {"role": "user", "content": text},
+                {"role": "user", "content": user_msg},
             ],
             "temperature": 0.2,
             "max_tokens": 256,
@@ -73,7 +81,7 @@ class OpenAICompatibleProvider(BaseProvider):
             raise ProviderError(f"{self.name}: unexpected response format") from exc
         if not isinstance(content, str):
             raise ProviderError(f"{self.name}: empty message content")
-        return content
+        return content if is_riva_nmt else clean_llm_subtitle_output(content, source_text=text)
 
 
 # Backwards-compatible alias

@@ -1,4 +1,4 @@
-"""Local Ollama LLM translation provider with VRAM keep-alive, tuned options, and NDJSON streaming."""
+"""Local Ollama LLM translation provider with VRAM keep-alive, few-shot anchoring, and NDJSON streaming."""
 from __future__ import annotations
 
 import json
@@ -11,7 +11,9 @@ from providers.base import (
     ProviderError,
     ProviderTier,
     StreamPartialCallback,
+    build_default_subtitle_system_prompt,
     clean_llm_subtitle_output,
+    frame_subtitle_user_message,
 )
 
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -26,12 +28,43 @@ DEFAULT_OLLAMA_OPTIONS: dict[str, object] = {
     "repeat_penalty": 1.08,
 }
 
-DEFAULT_OLLAMA_SYSTEM_PROMPT = (
-    "Sen gerçek zamanlı bir altyazı çevirmenisin. "
-    "Verilen altyazıyı doğal ve akıcı Türkçeye çevir. "
-    "Karakter/yer adlarını ve oyun/arayüz terimlerini koru; küçük OCR harf hatalarını bağlamdan düzelt. "
-    "Yalnızca hedef dildeki çeviriyi yaz; açıklama, tırnak işareti veya 'Çeviri:' ön eki ekleme."
-)
+DEFAULT_OLLAMA_SYSTEM_PROMPT = build_default_subtitle_system_prompt("tr")
+
+# Compact 2-turn few-shot anchors (Question + Imperative Identity) to stop 3B-4B models from answering
+_FEW_SHOT_ANCHORS_BY_LANG: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {
+    "tr": (
+        ("<subtitle>Where is your address?</subtitle>", "Adresin nerede?"),
+        ("<subtitle>Tell me who you are.</subtitle>", "Bana kim olduğunu söyle."),
+    ),
+    "de": (
+        ("<subtitle>Where is your address?</subtitle>", "Wo ist deine Adresse?"),
+        ("<subtitle>Tell me who you are.</subtitle>", "Sag mir, wer du bist."),
+    ),
+    "fr": (
+        ("<subtitle>Where is your address?</subtitle>", "Où est ton adresse ?"),
+        ("<subtitle>Tell me who you are.</subtitle>", "Dis-moi qui tu es."),
+    ),
+    "es": (
+        ("<subtitle>Where is your address?</subtitle>", "¿Cuál es tu dirección?"),
+        ("<subtitle>Tell me who you are.</subtitle>", "Dime quién eres."),
+    ),
+    "en": (
+        ("<subtitle>¿Dónde está tu dirección?</subtitle>", "Where is your address?"),
+        ("<subtitle>Dime quién eres.</subtitle>", "Tell me who you are."),
+    ),
+    "ru": (
+        ("<subtitle>Where is your address?</subtitle>", "Где твой адрес?"),
+        ("<subtitle>Tell me who you are.</subtitle>", "Скажи мне, кто ты."),
+    ),
+    "it": (
+        ("<subtitle>Where is your address?</subtitle>", "Dov'è il tuo indirizzo?"),
+        ("<subtitle>Tell me who you are.</subtitle>", "Dimmi chi sei."),
+    ),
+    "pt": (
+        ("<subtitle>Where is your address?</subtitle>", "Onde fica o seu endereço?"),
+        ("<subtitle>Tell me who you are.</subtitle>", "Diga-me quem você é."),
+    ),
+}
 
 _KEEP_ALIVE_RE = re.compile(r"^(?:-1|0|\d+(?:ms|s|m|h))$", re.IGNORECASE)
 
@@ -50,6 +83,19 @@ def normalize_ollama_keep_alive(value: str | int | None) -> str:
     return DEFAULT_OLLAMA_KEEP_ALIVE
 
 
+def build_ollama_few_shot_messages(target_lang: str = "tr") -> list[dict[str, str]]:
+    """Return 2 ultra-short user/assistant translation turns anchored to target_lang."""
+    base_code = (target_lang or "tr").strip().lower().split("-")[0]
+    pairs = _FEW_SHOT_ANCHORS_BY_LANG.get(base_code)
+    if not pairs:
+        return []
+    messages: list[dict[str, str]] = []
+    for user_ex, assistant_ex in pairs:
+        messages.append({"role": "user", "content": user_ex})
+        messages.append({"role": "assistant", "content": assistant_ex})
+    return messages
+
+
 class OllamaProvider(BaseProvider):
     """Native /api/chat client optimized for low-latency 3B-8B local subtitle models."""
 
@@ -59,6 +105,7 @@ class OllamaProvider(BaseProvider):
         base_url: str = DEFAULT_OLLAMA_BASE_URL,
         name: str = "ollama",
         tier: ProviderTier = ProviderTier.CONTEXT,
+        target_lang: str = "tr",
         client: httpx.AsyncClient | None = None,
         timeout_s: float = 12.0,
         keep_alive: str = DEFAULT_OLLAMA_KEEP_ALIVE,
@@ -72,6 +119,7 @@ class OllamaProvider(BaseProvider):
             client=client,
             timeout_s=timeout_s,
             max_avg_latency_ms=max_avg_latency_ms,
+            target_lang=target_lang,
         )
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -87,15 +135,21 @@ class OllamaProvider(BaseProvider):
         return self.stream_enabled
 
     def _build_payload(self, text: str, system_prompt: str, *, stream: bool) -> dict[str, object]:
-        sys_msg = system_prompt.strip() if system_prompt else DEFAULT_OLLAMA_SYSTEM_PROMPT
+        sys_msg = (
+            system_prompt.strip()
+            if system_prompt
+            else build_default_subtitle_system_prompt(self.target_lang)
+        )
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": sys_msg},
+            *build_ollama_few_shot_messages(self.target_lang),
+            {"role": "user", "content": frame_subtitle_user_message(text, self.target_lang)},
+        ]
         return {
             "model": self.model,
             "stream": stream,
             "keep_alive": self.keep_alive,
-            "messages": [
-                {"role": "system", "content": sys_msg},
-                {"role": "user", "content": text},
-            ],
+            "messages": messages,
             "options": dict(self.options),
         }
 

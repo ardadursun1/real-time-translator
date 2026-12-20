@@ -540,6 +540,7 @@ def build_providers_from_settings(
                 base_url=GROQ_BASE_URL,
                 name="groq",
                 tier=ProviderTier.FAST,
+                target_lang=target_lang,
                 client=client,
             )
         )
@@ -568,6 +569,7 @@ def build_providers_from_settings(
                     base_url=nim_base,
                     name="nvidia-nim-fast",
                     tier=ProviderTier.FAST,
+                    target_lang=target_lang,
                     client=client,
                     extra_body=_nim_extra(nim_fast_model),
                 )
@@ -579,6 +581,7 @@ def build_providers_from_settings(
                 base_url=nim_base,
                 name="nvidia-nim",
                 tier=ProviderTier.CONTEXT,
+                target_lang=target_lang,
                 client=client,
                 extra_body=_nim_extra(nim_model),
             )
@@ -587,7 +590,14 @@ def build_providers_from_settings(
     gemini_key = _pick("gemini", "api_key", "GEMINI_API_KEY")
     if gemini_key:
         gemini_model = _pick("gemini", "model", "GEMINI_MODEL", "gemini-2.0-flash")
-        providers.append(GeminiProvider(api_key=gemini_key, model=gemini_model, client=client))
+        providers.append(
+            GeminiProvider(
+                api_key=gemini_key,
+                model=gemini_model,
+                target_lang=target_lang,
+                client=client,
+            )
+        )
 
     openai_key = _pick("openai", "api_key", "OPENAI_API_KEY")
     if openai_key:
@@ -603,6 +613,7 @@ def build_providers_from_settings(
                 base_url=openai_base,
                 name="openai",
                 tier=ProviderTier.CONTEXT,
+                target_lang=target_lang,
                 client=client,
             )
         )
@@ -617,6 +628,7 @@ def build_providers_from_settings(
                 base_url=OPENROUTER_BASE_URL,
                 name="openrouter",
                 tier=ProviderTier.CONTEXT,
+                target_lang=target_lang,
                 client=client,
             )
         )
@@ -627,7 +639,14 @@ def build_providers_from_settings(
     )
     if claude_key:
         claude_model = _pick("claude", "model", "CLAUDE_MODEL", "claude-3-5-haiku-latest")
-        providers.append(ClaudeProvider(api_key=claude_key, model=claude_model, client=client))
+        providers.append(
+            ClaudeProvider(
+                api_key=claude_key,
+                model=claude_model,
+                target_lang=target_lang,
+                client=client,
+            )
+        )
 
     ollama_cfg = _sub("ollama")
     if "enabled" in ollama_cfg:
@@ -655,6 +674,7 @@ def build_providers_from_settings(
             OllamaProvider(
                 model=ollama_model,
                 base_url=ollama_url,
+                target_lang=target_lang,
                 keep_alive=ollama_keep_alive,
                 stream_enabled=ollama_stream,
                 client=client,
