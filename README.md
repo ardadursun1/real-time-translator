@@ -42,7 +42,7 @@ Configure any of the following in the **API Providers (BYOK)** tab—you can als
 - **Google Gemini:** Get a free-tier API key from [Google AI Studio](https://aistudio.google.com/apikey).
 - **OpenAI / Groq / OpenRouter:** Enter your key, `Base URL`, and `Model` name under the **OpenAI-Compatible** section.
 - **Anthropic Claude & DeepL:** Supported natively via their respective fields.
-- **Local / Offline (Ollama):** Point the Ollama provider to your local server for offline translation without cloud rate limits.
+- **Local / Offline (Ollama):** Point the Ollama provider to your local server for offline translation without cloud rate limits—pre-tuned with automatic VRAM `keep_alive` (`15m`), low-latency decoding parameters, and live token-by-token overlay streaming (no custom `Modelfile` needed).
 
 ---
 
@@ -65,12 +65,12 @@ No Python installation required:
 
 ```mermaid
 flowchart LR
-    A["Screen Capture<br/>DXGI (dxcam) / GDI Fallback<br/>10-15 FPS + Pixel Diff"] --> B["Preprocess<br/>Color/Gray Mask<br/>2x Upscale + 12px Pad"]
-    B --> C["Hybrid OCR<br/>WinRT Native (15-30ms)<br/>or RapidOCR (ONNX)"]
-    C --> D["Subtitle Debouncer<br/>Idle / Typing / Stable<br/>Early Sentence + Grace"]
+    A["Screen Capture<br/>DXGI (dxcam) / GDI Fallback<br/>10-15 FPS + Pixel Diff"] --> B["Preprocess<br/>Bright/Color Mask + 2-3 Frame<br/>Stabilizer + 2x Upscale"]
+    B --> C["Hybrid OCR + Garbage Filter<br/>WinRT Native (15-30ms)<br/>or RapidOCR (ONNX)"]
+    C --> D["Content-Aware Debouncer<br/>Game (Typewriter) or<br/>Video (Instant Fast-Cut)"]
     D --> E{"3-Layer Zero-Cost<br/>Filter (<2 ms)"}
-    E -- "Hit (0 API Cost)" --> H["Click-Through Overlay<br/>TopMost + NoActivate<br/>WDA_EXCLUDEFROMCAPTURE"]
-    E -- "Miss" --> F["Multi-API Router<br/>Pre-Router + Stale Guard<br/>+ Circuit Breaker"]
+    E -- "Hit (0 API Cost)" --> H["Click-Through Overlay<br/>TopMost + 50ms Stream Throttle<br/>WDA_EXCLUDEFROMCAPTURE"]
+    E -- "Miss" --> F["Multi-API Router<br/>Pre-Router + Stale Guard<br/>+ Ollama Live Stream"]
     F --> G["Deterministic<br/>Local Judge (<2 ms)"]
     G --> H
     G -. "<= 8 words auto-learn" .-> E
@@ -95,8 +95,13 @@ flowchart LR
   Uses `TopMost | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` so mouse clicks pass straight through to the underlying video player, browser, or game without stealing focus. Applies Win32 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so you can place the translated subtitle box **directly on top of** the original subtitle region without the capture engine reading its own overlay.
 - **Per-Monitor DPI Awareness V2 & Hybrid GPU Resilience:**
   Initializes `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` prior to Qt creation so 125% / 150% Windows scaling keeps ROI coordinates aligned. Safely probes DXGI Desktop Duplication and falls back to 64-bit GDI `BitBlt` on hybrid-GPU (Optimus) laptops.
-- **Streaming & Typewriter-Effect State Machine (`core/debounce.py`):**
-  Handles both instant movie/video subtitles and character-by-character streaming captions (`150–250 ms` stability window, OCR glyph-flicker folding, early sentence commit on `.` / `?` / `!`, and a `350 ms` blank-screen grace period to prevent scene-cut flicker).
+- **Bright Subtitle Mask, Temporal Stabilization & OCR Garbage Filter (`core/preprocess.py`, `core/ocr/base.py`):**
+  - **Bright Subtitle Mask (`bright`):** Channel-aware White Top-Hat local contrast + dark-outline detection isolates white and yellow subtitles over bright clouds, saturated skies, and noisy action scenes while cleaning micro-speckles without eroding punctuation dots.
+  - **Multi-Frame Temporal Stabilization:** Optional 2–3 frame ring buffer strips moving background clutter while immediately resetting on foreground text transitions (`0%` subtitle ghosting).
+  - **Deterministic OCR Garbage Filter:** Trims frame border artifacts (`|`, `_`, `■`) and drops non-linguistic symbol noise or low-confidence fragments before they reach the debouncer or API router.
+- **Content-Aware Debounce Profiles (`core/debounce.py`):**
+  - **Game / Typewriter Mode (`game`, default):** Waits for character-by-character progressive text (`200 ms` stability window, OCR glyph-flicker folding, early sentence commit on `.` / `?` / `!`, and `350 ms` blank-screen grace period).
+  - **Video / Movie Instant Mode (`video`):** Optimized for hardsub videos, films, and livestreams—confirms new captions in 2 consistent frames (`~80–95 ms`) to filter 1-frame OCR glitches, triggers immediate transitions on abrupt line cuts regardless of word overlap, and clears the overlay without delay when captions vanish.
 - **3-Layer Zero-Cost Pre-Filter (`core/zero_cost_filter.py`):**
   1. **L1 Regex Prompt Engine:** Instantly translates interactive prompts (`"Press E to interact"`, `"Hold Left Shift to sprint"`) via `config/default_actions.json` while ignoring regular dialogue sentences.
   2. **L2 Automatic `<NUM>` Masking:** Masks dynamic numbers (`"You gained 420 XP"` → `"You gained <NUM> XP"`) for $O(1)$ RAM dictionary hits.
@@ -107,7 +112,8 @@ flowchart LR
   - **Bounded Window & Smart Single:** Alternative 175 ms patience-window race or cost-optimized single-provider routing.
   - **Stale Guard (`generation_id`):** Monotonically increasing ID cancels and discards in-flight responses as soon as a new subtitle appears.
   - **Circuit Breaker:** Temporarily sidelines a provider for 60 seconds after consecutive HTTP errors (`429`/`5xx`) or when its 5-request rolling latency exceeds `1500 ms`.
-  - **Sliding Context & Custom Profile Glossary (`core/context_manager.py`):** Injects the last 5–8 dialogue turns and mandatory profile glossary terms (`config/profiles/<profile>.json`)—ideal for character names, lore, or technical terminology—into LLM prompts.
+  - **TTL-Aware Rolling Context & Custom Profile Glossary (`core/context_manager.py`):** Configurable `0–5` turn ring buffer (default `3`, `0` = off) with automatic `50s` silence TTL expiry, profile/language switch reset, and UI-prompt isolation so cached HUD prompts never pollute dialogue context, alongside mandatory per-profile glossary rules (`config/profiles/<profile>.json`).
+  - **Local Ollama Optimization & Live Streaming (`providers/ollama_provider.py`, `ui/overlay.py`):** Injects `keep_alive` (`15m`) and tuned subtitle decoding options (`temperature=0.15`, `top_p=0.85`, `num_ctx=1024`, `num_predict=128`, `repeat_penalty=1.08`) directly in `/api/chat` requests. Streams NDJSON tokens live to the overlay via a thread-safe `50 ms` Qt throttle—cancelling and closing the HTTP stream immediately on new `generation_id` preemption, and committing to Local Judge, SQLite cache, and rolling context only when the stream finishes intact.
 - **Bilingual UI (EN / TR) & Safe Startup (`core/i18n.py`):**
   Automatically matches your Windows system language (English default, Turkish supported) and allows live switching in Settings. Launches with translation **paused by default** so you can align boxes with `F9` before starting, with a dedicated **Start / Stop Translation** toggle, automatic whitespace trimming on pasted API keys, standard taskbar minimize (`_`), and clean exit (`X`).
 
@@ -156,8 +162,10 @@ Copy-Item .env.example .env
 | `--setup` | Start directly in `F9` region positioning mode |
 | `--profile <name>` | Activate a specific profile (`config/profiles/<name>.json` + isolated SQLite table) |
 | `--strategy {progressive,bounded_window,smart_single}` | Override multi-API execution strategy |
+| `--mode {game,video}` | Select `game` (typewriter dialogue) or `video` (instant fast-cut subtitles) |
 | `--ocr {winrt,rapidocr}` | Select Windows Native OCR or RapidOCR (ONNX) |
-| `--color {gray,white,yellow}` | Apply HSV brightness/color masking before 2x upscaling |
+| `--color {gray,bright,white,yellow}` | Select grayscale, bright white+yellow contrast mask, or single-color HSV mask |
+| `--stabilize` | Enable 2–3 frame anti-ghosting temporal background stabilization |
 | `--style {band,outline}` | Choose semi-transparent dark band or high-contrast outlined text |
 | `--list-langs` | Print installed Windows Native OCR language tags and exit |
 
@@ -188,14 +196,14 @@ real-time-translator/
 ├── core/
 │   ├── i18n.py                   # Lightweight JSON localization & system locale detector
 │   ├── capture.py                # DXGI (dxcam) + GDI fallback & pixel-diff detector
-│   ├── preprocess.py             # HSV color masking, 2x cubic upscale & 12px padding
+│   ├── preprocess.py             # Bright/HSV masking, temporal stabilizer, 2x upscale & pad
 │   ├── ocr/
-│   │   ├── base.py               # BaseOCR interface & multiline noise sanitizer
+│   │   ├── base.py               # BaseOCR interface, border trimmer & OCR garbage filter
 │   │   ├── winrt_ocr.py          # Windows.Media.Ocr async engine
 │   │   └── rapid_ocr.py          # Optional lazy-loaded RapidOCR (ONNX) engine
-│   ├── debounce.py               # Streaming/typewriter state machine & grace period
+│   ├── debounce.py               # Game (typewriter) & Video (instant fast-cut) state machine
 │   ├── zero_cost_filter.py       # 3-layer RAM filter + async SQLite WAL LRU cache
-│   ├── context_manager.py        # Sliding dialogue window (5-8 turns) & glossary loader
+│   ├── context_manager.py        # TTL rolling context window (0-5 turns) & glossary loader
 │   ├── judge.py                  # Deterministic <2ms Local Judge scoring engine
 │   └── router.py                 # Multi-API orchestrator, Stale Guard & Circuit Breaker
 ├── providers/                    # Async httpx clients (OpenAI/NIM/Groq, Gemini, Claude, DeepL, Ollama)
@@ -214,7 +222,7 @@ real-time-translator/
 ## Running Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
+.\.venv\Scripts\python.exe -m pytest -v
 ```
 
 ---

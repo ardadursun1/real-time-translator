@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.context_manager import DEFAULT_WINDOW_SIZE, PROFILES_DIR
+from core.debounce import SubtitleMode
 from core.i18n import UI_LANGUAGE_OPTIONS, get_i18n, set_language, t
 from core.ocr import available_languages, is_rapidocr_available
 from core.preprocess import ColorMode
@@ -116,6 +117,7 @@ class AppSettings:
     ui_language: str = "auto"
     source_lang: str = "en-US"
     target_lang: str = "tr"
+    subtitle_mode: str = SubtitleMode.GAME.value
     ocr_engine: str = "winrt"
     color_mode: str = ColorMode.GRAY.value
     temporal_stabilization: bool = False
@@ -240,6 +242,8 @@ def load_app_settings(path: Path = DEFAULT_SETTINGS_PATH) -> AppSettings:
         settings.source_lang = raw["source_lang"].strip()
     if isinstance(raw.get("target_lang"), str) and raw["target_lang"].strip():
         settings.target_lang = raw["target_lang"].strip()
+    if isinstance(raw.get("subtitle_mode"), str) and raw["subtitle_mode"].strip() in {m.value for m in SubtitleMode}:
+        settings.subtitle_mode = raw["subtitle_mode"].strip()
     if isinstance(raw.get("ocr_engine"), str) and raw["ocr_engine"].strip() in ("winrt", "rapidocr"):
         settings.ocr_engine = raw["ocr_engine"].strip()
     if isinstance(raw.get("color_mode"), str) and raw["color_mode"].strip() in {m.value for m in ColorMode}:
@@ -290,6 +294,7 @@ def save_app_settings(settings: AppSettings, path: Path = DEFAULT_SETTINGS_PATH)
             "ui_language": ui_lang,
             "source_lang": settings.source_lang.strip() or "en-US",
             "target_lang": settings.target_lang.strip() or "tr",
+            "subtitle_mode": settings.subtitle_mode.strip() or SubtitleMode.GAME.value,
             "ocr_engine": settings.ocr_engine.strip() or "winrt",
             "color_mode": settings.color_mode.strip() or ColorMode.GRAY.value,
             "temporal_stabilization": bool(settings.temporal_stabilization),
@@ -510,6 +515,13 @@ class SettingsWindow(QWidget):
                 ("tr", t("ui_lang.tr")),
             ],
         )
+        self._update_combo_texts(
+            self._subtitle_mode_combo,
+            [
+                (SubtitleMode.GAME.value, t("mode.game")),
+                (SubtitleMode.VIDEO.value, t("mode.video")),
+            ],
+        )
         rapid_status = t("ocr.status_installed") if is_rapidocr_available() else t("ocr.status_missing")
         self._update_combo_texts(
             self._ocr_engine_combo,
@@ -643,6 +655,11 @@ class SettingsWindow(QWidget):
         ):
             self._target_lang_combo.addItem(label, code)
         ocr_form.addRow(self._lbl("label.target_lang"), self._target_lang_combo)
+
+        self._subtitle_mode_combo = QComboBox()
+        self._subtitle_mode_combo.addItem("", SubtitleMode.GAME.value)
+        self._subtitle_mode_combo.addItem("", SubtitleMode.VIDEO.value)
+        ocr_form.addRow(self._lbl("label.subtitle_mode"), self._subtitle_mode_combo)
 
         self._ocr_engine_combo = QComboBox()
         self._ocr_engine_combo.addItem("", "winrt")
@@ -819,6 +836,7 @@ class SettingsWindow(QWidget):
 
         self._source_lang_combo.setCurrentText(s.source_lang)
         self._set_combo_by_data(self._target_lang_combo, s.target_lang)
+        self._set_combo_by_data(self._subtitle_mode_combo, s.subtitle_mode)
         self._set_combo_by_data(self._ocr_engine_combo, s.ocr_engine)
         self._set_combo_by_data(self._color_combo, s.color_mode)
         self._temporal_stab_chk.setChecked(bool(s.temporal_stabilization))
@@ -1027,6 +1045,7 @@ class SettingsWindow(QWidget):
             ui_language=ui_lang,
             source_lang=self._source_lang_combo.currentText().strip() or "en-US",
             target_lang=str(self._target_lang_combo.currentData() or "tr").strip(),
+            subtitle_mode=str(self._subtitle_mode_combo.currentData() or SubtitleMode.GAME.value).strip(),
             ocr_engine=selected_ocr,
             color_mode=str(self._color_combo.currentData() or ColorMode.GRAY.value).strip(),
             temporal_stabilization=self._temporal_stab_chk.isChecked(),

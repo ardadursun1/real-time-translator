@@ -58,7 +58,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from core.capture import CaptureError, Region, RegionCapture  # noqa: E402
 from core.context_manager import ContextManager  # noqa: E402
 from core.debounce import (  # noqa: E402
-    DebounceConfig, LineInterrupted, ScreenCleared, SegmentReady, SubtitleDebouncer,
+    DebounceConfig, LineInterrupted, ScreenCleared, SegmentReady, SubtitleDebouncer, SubtitleMode,
 )
 from core.i18n import set_language, t  # noqa: E402
 from core.ocr import (  # noqa: E402
@@ -114,6 +114,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--monitor", type=int, default=None, help="Monitor index. Default: saved or 0")
     parser.add_argument("--fps", type=int, default=None, help=f"Scan rate {MIN_FPS}-{MAX_FPS}. Default: saved or 12")
     parser.add_argument("--lang", default=None, help="Source OCR language tag, e.g. en-US.")
+    parser.add_argument(
+        "--mode", choices=[m.value for m in SubtitleMode], default=None,
+        help="Subtitle debounce mode ('game' for typewriter dialogue, 'video' for instant cuts).",
+    )
     parser.add_argument("--ocr", choices=["winrt", "rapidocr"], default=None, help="OCR engine override.")
     parser.add_argument("--color", choices=[m.value for m in ColorMode], default=None,
                         help="Subtitle colour mask ('gray', 'bright', 'white', 'yellow').")
@@ -277,6 +281,9 @@ def _apply_cli_overrides(app_cfg: AppSettings, args: argparse.Namespace) -> bool
     if args.lang is not None and args.lang != app_cfg.source_lang:
         app_cfg.source_lang = args.lang
         changed = True
+    if args.mode is not None and args.mode != app_cfg.subtitle_mode:
+        app_cfg.subtitle_mode = args.mode
+        changed = True
     if args.ocr is not None and args.ocr != app_cfg.ocr_engine:
         app_cfg.ocr_engine = args.ocr
         changed = True
@@ -359,7 +366,10 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
     )
     stabilizer = TemporalStabilizer()
     debouncer = SubtitleDebouncer(DebounceConfig(
-        stable_ms=args.stable_ms, grace_ms=args.grace_ms, early_commit=not args.no_early_commit,
+        mode=SubtitleMode(app_cfg.subtitle_mode),
+        stable_ms=args.stable_ms,
+        grace_ms=args.grace_ms,
+        early_commit=not args.no_early_commit,
     ))
     zero_cost = ZeroCostFilter(game_profile=app_cfg.active_profile)
     context_mgr = ContextManager(
@@ -522,6 +532,7 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                     color_mode=ColorMode(new_cfg.color_mode),
                     temporal_stabilize=new_cfg.temporal_stabilization,
                 )
+                debouncer.set_mode(SubtitleMode(new_cfg.subtitle_mode))
 
                 new_style = OverlayStyle(new_cfg.overlay_style)
                 if overlay is not None:
@@ -559,8 +570,8 @@ async def run_pipeline(args: argparse.Namespace, app: QApplication, stop: asynci
                 app_cfg = new_cfg
                 pending_detector_reset = True
                 logger.info(
-                    "Applied updated settings: fps=%d ocr=%s strategy=%s profile=%s providers=%s",
-                    app_cfg.fps, ocr.name, app_cfg.strategy, app_cfg.active_profile,
+                    "Applied updated settings: fps=%d mode=%s ocr=%s strategy=%s profile=%s providers=%s",
+                    app_cfg.fps, app_cfg.subtitle_mode, ocr.name, app_cfg.strategy, app_cfg.active_profile,
                     [p.name for p in new_providers],
                 )
                 set_language(new_cfg.ui_language)
